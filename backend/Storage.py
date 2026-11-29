@@ -20,6 +20,7 @@ from azure.storage.blob import BlobServiceClient
 logger = logging.getLogger(__name__)
 
 from . import Searching, Version  # noqa: E402
+from .conversation import ConversationHistory  # noqa: E402
 
 
 def warn_if_shared_key_configured() -> None:
@@ -354,7 +355,7 @@ class ConversationMetadataStore:
         username: str,
         conversation_id: str,
         db_version: int,
-        history: list[dict],
+        history: ConversationHistory | list[dict],
         conversation_title: str | None = None,
     ) -> bool:
         """Store conversation: blob for JSON data, Table Storage for metadata.
@@ -373,10 +374,15 @@ class ConversationMetadataStore:
             return False
 
         # 1. Store conversation JSON in blob storage
+        payload = (
+            history.to_storage()
+            if isinstance(history, ConversationHistory)
+            else history
+        )
         blob_name = self.blob_store.store_conversation_blob(
             username,
             conversation_id,
-            history,
+            payload,
         )
         if not blob_name:
             return False
@@ -511,7 +517,11 @@ class ConversationMetadataStore:
                 row_key=conversation_id,
             )
         except ResourceNotFoundError:
-            logger.warning("Conversation %s not found for user %s", conversation_id, username)
+            logger.warning(
+                "Conversation %s not found for user %s",
+                conversation_id,
+                username,
+            )
             return False
         else:
             entity["deleted"] = True
@@ -520,8 +530,12 @@ class ConversationMetadataStore:
             )
             try:
                 self.table_client.update_entity(entity)
-            except HttpResponseError as e:
-                logger.exception("Error marking conversation %s as deleted for user %s: %s", conversation_id, username, e)  # noqa: TRY401
+            except HttpResponseError:
+                logger.exception(
+                    "Error marking conversation %s as deleted for user %s",
+                    conversation_id,
+                    username,
+                )
                 return False
             return True
 
@@ -717,7 +731,11 @@ class KnowledgeSearchMetadataStore:
             key: plotly.io.from_json(plot_dict) if plot_dict is not None else None
             for key, plot_dict in results_dict["plots"].items()
         }
-        logger.info("Loaded detailed search %s: settings=%r", search_id, download_dict["settings"])
+        logger.info(
+            "Loaded detailed search %s: settings=%r",
+            search_id,
+            download_dict["settings"],
+        )
 
         # Combine metadata and detailed data
         return {

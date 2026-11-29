@@ -1,5 +1,6 @@
 """Tests for the AssistantTools module."""
 
+import asyncio
 import json
 import os
 from unittest.mock import Mock
@@ -7,7 +8,20 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-from backend.AssistantTools import AnalyzeResultsTool, SearchTool, SkillsTool
+from backend import AssistantTools
+from backend.AssistantTools import (
+    SearchInput,
+    SkillReader,
+    ToolCallInput,
+    ToolRuntime,
+    analyze_results,
+    current_username,
+    delegate_analysis,
+    read_skill,
+    reset_tool_runtime,
+    search,
+    set_tool_runtime,
+)
 
 SEARCH = {
     "query": "",
@@ -55,38 +69,69 @@ def analysis_df() -> pd.DataFrame:
     )
 
 
-@pytest.fixture
-def analyze_tool(analysis_df: pd.DataFrame) -> AnalyzeResultsTool:
-    """Build an AnalyzeResultsTool whose embedded search returns fixture rows.
+def _build_searcher(
+    frame: pd.DataFrame,
+    *,
+    side_effect: Exception | None = None,
+) -> Mock:
+    """Build a mocked searcher for a result frame.
 
     Returns:
-        AnalyzeResultsTool: Tool backed by a mocked searcher.
+        Mock: The configured searcher.
     """
     searcher = Mock()
-    searcher.knowledge_search.return_value = (
-        analysis_df,
-        {"total_results": len(analysis_df), "relevant_results": len(analysis_df)},
-        {},
-    )
-    return AnalyzeResultsTool(searcher)
+    if side_effect is not None:
+        searcher.knowledge_search.side_effect = side_effect
+    else:
+        searcher.knowledge_search.return_value = (
+            frame,
+            {"total_results": len(frame), "relevant_results": len(frame)},
+            {},
+        )
+    return searcher
 
 
-def _run(tool: AnalyzeResultsTool, params: dict) -> dict:
+def _configure_searcher(
+    frame: pd.DataFrame,
+    *,
+    side_effect: Exception | None = None,
+) -> Mock:
+    """Configure the tool runtime with a mocked searcher.
+
+    Returns:
+        Mock: The configured searcher.
+    """
+    searcher = _build_searcher(frame, side_effect=side_effect)
+    set_tool_runtime(ToolRuntime(searcher=searcher))
+    return searcher
+
+
+@pytest.fixture(autouse=True)
+def analysis_searcher(analysis_df: pd.DataFrame):
+    """Configure a searcher whose embedded search returns fixture rows.
+
+    Yields:
+        Mock: The configured searcher.
+    """
+    searcher = _build_searcher(analysis_df)
+    token = set_tool_runtime(ToolRuntime(searcher=searcher))
+    yield searcher
+    reset_tool_runtime(token)
+
+
+def _run(params: dict) -> dict:
     """Execute a statistics call and decode the JSON result.
 
     Returns:
         dict: Decoded analysis payload.
     """
-    result = tool.execute(search=SEARCH, **params)
+    result = analyze_results(search=SEARCH, **params)
     return json.loads(result)
 
 
-def test_analyze_groupby_document_type(analyze_tool: AnalyzeResultsTool):
+def test_analyze_groupby_document_type():
     """Count rows by document type."""
-    result = _run(
-        analyze_tool,
-        {"fn": "size", "by": ["document_type"]},
-    )
+    result = _run({"fn": "size", "by": ["document_type"]})
 
     assert result["matched_rows"] == 5  # noqa: PLR2004
     counts = {row["document_type"]: row["value"] for row in result["rows"]}
@@ -99,10 +144,9 @@ def test_analyze_groupby_document_type(analyze_tool: AnalyzeResultsTool):
     assert result["groups"] == 4  # noqa: PLR2004
 
 
-def test_analyze_filter_unique_reports(analyze_tool: AnalyzeResultsTool):
+def test_analyze_filter_unique_reports():
     """Filter by agency and count unique reports."""
     result = _run(
-        analyze_tool,
         {
             "fn": "nunique",
             "column": "report_id",
@@ -114,12 +158,9 @@ def test_analyze_filter_unique_reports(analyze_tool: AnalyzeResultsTool):
     assert result["matched_rows"] == 2  # noqa: PLR2004
 
 
-def test_analyze_groupby_year_size(analyze_tool: AnalyzeResultsTool):
+def test_analyze_groupby_year_size():
     """Group by year and count rows."""
-    result = _run(
-        analyze_tool,
-        {"fn": "size", "by": ["year"]},
-    )
+    result = _run({"fn": "size", "by": ["year"]})
 
     assert {row["year"]: row["value"] for row in result["rows"]} == {
         2020: 2,
@@ -128,21 +169,17 @@ def test_analyze_groupby_year_size(analyze_tool: AnalyzeResultsTool):
     }
 
 
-def test_analyze_mean_fatalities(analyze_tool: AnalyzeResultsTool):
+def test_analyze_mean_fatalities():
     """Calculate the average fatalities."""
-    result = _run(
-        analyze_tool,
-        {"fn": "mean", "column": "fatalities"},
-    )
+    result = _run({"fn": "mean", "column": "fatalities"})
 
     assert result["value"] == pytest.approx(1.2)
     assert result["matched_rows"] == 5  # noqa: PLR2004
 
 
-def test_analyze_groupby_agency_nunique(analyze_tool: AnalyzeResultsTool):
+def test_analyze_groupby_agency_nunique():
     """Group by agency and count unique reports."""
     result = _run(
-        analyze_tool,
         {
             "by": ["agency"],
             "fn": "nunique",
@@ -157,10 +194,9 @@ def test_analyze_groupby_agency_nunique(analyze_tool: AnalyzeResultsTool):
     }
 
 
-def test_analyze_groupby_mean_round(analyze_tool: AnalyzeResultsTool):
+def test_analyze_groupby_mean_round():
     """Group by mode, average fatalities, and round the result."""
     result = _run(
-        analyze_tool,
         {
             "by": ["mode"],
             "fn": "mean",
@@ -176,10 +212,9 @@ def test_analyze_groupby_mean_round(analyze_tool: AnalyzeResultsTool):
     }
 
 
-def test_analyze_mean_fatalities_with_filter(analyze_tool: AnalyzeResultsTool):
+def test_analyze_mean_fatalities_with_filter():
     """Average fatalities for aviation only."""
     result = _run(
-        analyze_tool,
         {
             "fn": "mean",
             "column": "fatalities",
@@ -191,10 +226,9 @@ def test_analyze_mean_fatalities_with_filter(analyze_tool: AnalyzeResultsTool):
     assert result["matched_rows"] == 2  # noqa: PLR2004
 
 
-def test_analyze_fatal_accidents(analyze_tool: AnalyzeResultsTool):
+def test_analyze_fatal_accidents():
     """Average fatalities among fatal accidents only."""
     result = _run(
-        analyze_tool,
         {
             "fn": "mean",
             "column": "fatalities",
@@ -207,10 +241,9 @@ def test_analyze_fatal_accidents(analyze_tool: AnalyzeResultsTool):
     assert result["matched_rows"] == 3  # noqa: PLR2004
 
 
-def test_analyze_numeric_range_filter(analyze_tool: AnalyzeResultsTool):
+def test_analyze_numeric_range_filter():
     """Combine two numeric comparisons on one column."""
     result = _run(
-        analyze_tool,
         {
             "fn": "mean",
             "column": "fatalities",
@@ -222,10 +255,9 @@ def test_analyze_numeric_range_filter(analyze_tool: AnalyzeResultsTool):
     assert result["matched_rows"] == 2  # noqa: PLR2004
 
 
-def test_analyze_text_contains(analyze_tool: AnalyzeResultsTool):
+def test_analyze_text_contains():
     """Count reports whose document text contains a phrase."""
     result = _run(
-        analyze_tool,
         {
             "fn": "size",
             "filters": {"document": {"contains": "ENGINE"}},
@@ -245,12 +277,9 @@ def test_analyze_deduplicates_reports():
             "fatalities": [2, 2, 0],
         },
     )
-    searcher = Mock()
-    searcher.knowledge_search.return_value = (frame, {"total_results": 3}, {})
-    tool = AnalyzeResultsTool(searcher)
+    _configure_searcher(frame)
 
     result = _run(
-        tool,
         {
             "fn": "mean",
             "column": "fatalities",
@@ -265,11 +294,9 @@ def test_analyze_deduplicates_reports():
 def test_analyze_document_excluded_warns():
     """Filtering on an excluded document column gives a loud message."""
     frame = pd.DataFrame({"report_id": ["R1"], "document": ["text"]})
-    searcher = Mock()
-    searcher.knowledge_search.return_value = (frame, {"total_results": 1}, {})
-    tool = AnalyzeResultsTool(searcher)
+    _configure_searcher(frame)
 
-    result = tool.execute(
+    result = analyze_results(
         search={**SEARCH, "exclude_document": True},
         fn="size",
         filters={"document": {"contains": "engine"}},
@@ -279,54 +306,48 @@ def test_analyze_document_excluded_warns():
     assert "exclude_document=true" in result
 
 
-def test_analyze_runs_embedded_search(analyze_tool: AnalyzeResultsTool):
+def test_analyze_runs_embedded_search(analysis_searcher: Mock):
     """Analysis performs its own search instead of reading global state."""
-    _run(analyze_tool, {"fn": "size"})
+    _run({"fn": "size"})
 
-    analyze_tool.searcher.knowledge_search.assert_called_once()
-    assert not hasattr(analyze_tool, "_last_results")
+    analysis_searcher.knowledge_search.assert_called_once()
+    assert not hasattr(AssistantTools, "_last_results")
 
 
-def test_analyze_rejects_unknown_parameter(analyze_tool: AnalyzeResultsTool):
-    """Reject typos instead of silently ignoring them."""
-    result = analyze_tool.execute(
+def test_analyze_limit_requires_grouping():
+    """Reject limit when there is no group-by instead of ignoring it."""
+    result = analyze_results(
         search=SEARCH,
         fn="mean",
         column="fatalities",
-        filter={"agency": "TAIC"},
-    )
-
-    assert "Unknown parameter(s): filter" in result
-
-
-def test_analyze_limit_requires_grouping(analyze_tool: AnalyzeResultsTool):
-    """Reject limit when there is no group-by instead of ignoring it."""
-    result = analyze_tool.execute(
-        search=SEARCH, fn="mean", column="fatalities", limit=10,
+        limit=10,
     )
 
     assert "`limit` only applies when `by` is provided" in result
 
 
-def test_analyze_rejects_column_with_size(analyze_tool: AnalyzeResultsTool):
+def test_analyze_rejects_column_with_size():
     """Reject a column when fn=size instead of silently ignoring it."""
-    result = analyze_tool.execute(search=SEARCH, fn="size", column="report_id")
+    result = analyze_results(search=SEARCH, fn="size", column="report_id")
 
     assert "`column` is not used when fn='size'" in result
 
 
-def test_analyze_rejects_excessive_limit(analyze_tool: AnalyzeResultsTool):
+def test_analyze_rejects_excessive_limit():
     """Reject limit values above the cap instead of silently reducing them."""
-    result = analyze_tool.execute(
-        search=SEARCH, fn="size", by=["agency"], limit=500,
+    result = analyze_results(
+        search=SEARCH,
+        fn="size",
+        by=["agency"],
+        limit=500,
     )
 
     assert "`limit` cannot exceed 200" in result
 
 
-def test_analyze_rejects_unknown_column(analyze_tool: AnalyzeResultsTool):
+def test_analyze_rejects_unknown_column():
     """Reject column names that are not part of the search results."""
-    result = analyze_tool.execute(
+    result = analyze_results(
         search=SEARCH,
         fn="mean",
         column="__import__('os')",
@@ -334,13 +355,6 @@ def test_analyze_rejects_unknown_column(analyze_tool: AnalyzeResultsTool):
 
     assert "Analysis error" in result
     assert "Unknown column" in result
-
-
-def test_analyze_rejects_legacy_expression(analyze_tool: AnalyzeResultsTool):
-    """The old arbitrary-Python expression parameter is rejected."""
-    result = analyze_tool.execute(expression="__import__('os').system('true')")
-
-    assert "no longer supported" in result
 
 
 def _search_results_frame() -> pd.DataFrame:
@@ -364,21 +378,6 @@ def _search_results_frame() -> pd.DataFrame:
     )
 
 
-def _search_tool() -> SearchTool:
-    """Build a SearchTool backed by a mocked searcher.
-
-    Returns:
-        SearchTool: Tool that always returns one safety-issue row.
-    """
-    searcher = Mock()
-    searcher.knowledge_search.return_value = (
-        _search_results_frame(),
-        {"total_results": 1, "relevant_results": 1},
-        {},
-    )
-    return SearchTool(searcher)
-
-
 @pytest.mark.parametrize(
     ("query", "limit", "document_expected"),
     [
@@ -393,7 +392,9 @@ def test_search_defaults_exclude_document_for_broad_queries(
     document_expected: bool,  # noqa: FBT001
 ):
     """Broad searches omit document text by default; narrow queries keep it."""
-    result = _search_tool().execute(
+    _configure_searcher(_search_results_frame())
+
+    result = search(
         query=query,
         limit=limit,
         year_range=(2015, 2026),
@@ -407,7 +408,9 @@ def test_search_defaults_exclude_document_for_broad_queries(
 
 def test_search_explicit_exclude_document_override():
     """An explicit exclude_document=false keeps document text for broad searches."""
-    result = _search_tool().execute(
+    _configure_searcher(_search_results_frame())
+
+    result = search(
         query="supervision",
         limit=500,
         exclude_document=False,
@@ -423,11 +426,12 @@ def test_search_explicit_exclude_document_override():
 
 def test_search_failure_reports_original_error():
     """A failing search must not mask the cause with UnboundLocalError."""
-    searcher = Mock()
-    searcher.knowledge_search.side_effect = ValueError(
-        "No field named safety_issue",
+    _configure_searcher(
+        pd.DataFrame(),
+        side_effect=ValueError("No field named safety_issue"),
     )
-    result = SearchTool(searcher).execute(
+
+    result = search(
         query="",
         year_range=(2020, 2025),
         document_type=["safety_issue"],
@@ -439,21 +443,25 @@ def test_search_failure_reports_original_error():
     assert "No field named safety_issue" in result
 
 
-def test_read_skill_confined_to_skills_dir(tmp_path, monkeypatch):
-    """read_skill reads valid skills and rejects path traversal."""
+def test_skill_reader_confined_to_skills_dir(tmp_path, monkeypatch):
+    """SkillReader reads valid skills and rejects path traversal."""
     skills_dir = tmp_path / "skills"
     skills_dir.mkdir()
     (skills_dir / "good.md").write_text(
         "---\nname: good\n---\nGOOD CONTENT",
         encoding="utf-8",
     )
-    monkeypatch.setattr(SkillsTool, "_skills_dir", skills_dir)
+    reader = SkillReader(skills_dir)
 
-    assert SkillsTool.execute(skill_name="good") == "GOOD CONTENT"
+    assert reader.read("good") == "GOOD CONTENT"
+    assert "**good**" in reader.available_markdown()
 
     for skill_name in ("../outside", "/etc/passwd", "good.md"):
-        result = SkillsTool.execute(skill_name=skill_name)
+        result = reader.read(skill_name)
         assert result.startswith("Invalid skill name.")
+
+    monkeypatch.setattr(AssistantTools, "SkillReader", lambda: reader)
+    assert read_skill(skill_name="good") == "GOOD CONTENT"
 
 
 @pytest.mark.skipif(
@@ -462,8 +470,8 @@ def test_read_skill_confined_to_skills_dir(tmp_path, monkeypatch):
 )
 def test_tool_execution_search(mock_searcher):
     """Test that search tool actually executes."""
-    search_tool = SearchTool(mock_searcher)
-    result = search_tool.execute(
+    set_tool_runtime(ToolRuntime(searcher=mock_searcher))
+    result = search(
         query="safety factor",
         document_type=["safety_issue"],
         year_range=(2010, 2024),
@@ -475,3 +483,68 @@ def test_tool_execution_search(mock_searcher):
     assert isinstance(result, str)
     assert len(result) > 0
     assert "table" in result.lower()  # Should return a html table
+
+
+@pytest.mark.parametrize("as_model", [False, True])
+def test_analyze_accepts_search_input(
+    analysis_df: pd.DataFrame,
+    *,
+    as_model: bool,
+):
+    """Nested search input works as a model or a plain mapping."""
+    _configure_searcher(analysis_df)
+    search_value = SearchInput(**SEARCH) if as_model else SEARCH
+
+    result = analyze_results(
+        search=search_value,
+        fn="size",
+        distinct_by="report_id",
+    )
+
+    assert json.loads(result)["value"] == 5  # noqa: PLR2004
+
+
+def test_delegate_analysis_runs_plain_function():
+    """Delegation resolves tool names to the module's plain functions."""
+    client = Mock()
+    client.responses.create.return_value.output_text = "Delegated summary"
+    set_tool_runtime(
+        ToolRuntime(
+            searcher=Mock(),
+            analysis_client=client,
+            analysis_model="test-model",
+            delegate_system_prompt="You are a delegated TAIC analyst.",
+        ),
+    )
+
+    result = delegate_analysis(
+        tool_calls=[
+            ToolCallInput(
+                name="documentation",
+                arguments={"documents": ["readme"]},
+            ),
+        ],
+        instruction="Summarize",
+    )
+
+    assert result == "Delegated summary"
+    call = client.responses.create.call_args.kwargs
+    assert "TAIC smart tools" in call["input"]
+    assert call["instructions"] == "You are a delegated TAIC analyst."
+
+
+def test_tool_runtime_is_isolated_between_tasks():
+    """Concurrent turns keep separate usernames and services."""
+
+    async def run_turn(username: str) -> str | None:
+        token = set_tool_runtime(ToolRuntime(searcher=Mock(), username=username))
+        try:
+            await asyncio.sleep(0)
+            return current_username()
+        finally:
+            reset_tool_runtime(token)
+
+    async def run_concurrently():
+        return await asyncio.gather(run_turn("alice"), run_turn("bob"))
+
+    assert asyncio.run(run_concurrently()) == ["alice", "bob"]

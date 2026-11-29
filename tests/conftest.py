@@ -14,6 +14,8 @@ from fastapi.testclient import TestClient
 os.environ.setdefault("DEV", "true")
 os.environ["NO_LOGIN"] = "false"
 os.environ["NO_LOGS"] = "false"
+# Keep test runs from exporting traces to Application Insights.
+os.environ.setdefault("OTEL_SDK_DISABLED", "true")
 dotenv.load_dotenv(override=False)  # Load .env only for values not already set
 
 # The test environment must point at test-only storage. Warn loudly if the

@@ -1,9 +1,9 @@
 ---
 name: finding-previous-occurrences
-description: When the user asks to find previous occurrences of a specific safety issue, recommendation, or accident occurrence. Only use when the user supplies a specific issue or recommendation. Do not use for aggregate counts, trends, or broad topic searches.
+description: When the user asks to find previous occurrences of a specific safety issue, or recommendation. Only use when the user supplies a specific issue or recommendation. Do not use for aggregate counts, trends, or broad topic searches.
 ---
 
-This skill is for finding previous occurrences of a specific safety issue, recommendation, or accident occurrence. Do not use it for aggregate counts, totals, trends, or broad topic sweeps; use the `analyze_results` or `search` tools for those.
+This skill is for finding previous occurrences of a specific safety issue, recommendation. Do not use it for aggregate counts, totals, trends, or broad topic sweeps; use the `analyze_results` or `search` tools for those.
 
 If not given a specific safety issue, recommendation, or accident occurrence, you should ask what the user wants to find previous occurrences of. If given one, search for previous occurrences of it. 
 

@@ -9,7 +9,7 @@ import plotly.express as px
 import pytest
 
 from app import conversation_store, knowledge_search_store
-from backend.Assistant import CompleteHistory
+from backend.conversation import ConversationHistory
 from backend.Searching import SearchParams
 
 
@@ -21,7 +21,7 @@ def test_conversation_save_and_load(mock_assistant):
     """Test saving and loading conversations."""
     # Create a conversation
     conversation_id = str(uuid.uuid4())
-    history = CompleteHistory([])
+    history = ConversationHistory([])
     history.add_message("user", "Test question")
     history.add_message("assistant", "Test answer")
 

@@ -27,7 +27,7 @@ from lancedb.embeddings.utils import TEXT  # noqa: E402
 from rich import print as rich_print  # noqa: E402
 from rich import table  # noqa: E402
 
-from .AzureAuth import get_openai_client  # noqa: E402
+from .AzureAI import get_openai_client  # noqa: E402
 
 logger = logging.getLogger(__name__)
 

@@ -5,7 +5,7 @@ This guide will help you set up a local development environment for TAIC Smart T
 ## Prerequisites
 
 - Linux or WSL (Windows Subsystem for Linux)
-- Python 3.10, 3.11, or 3.12
+- Python 3.11 or 3.12
 - Git
 - Azure CLI
 - AzCopy
