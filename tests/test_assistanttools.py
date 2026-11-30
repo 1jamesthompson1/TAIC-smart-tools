@@ -1,6 +1,7 @@
 """Tests for the AssistantTools module."""
 
 import asyncio
+import contextvars
 import json
 import os
 from unittest.mock import Mock
@@ -548,3 +549,15 @@ def test_tool_runtime_is_isolated_between_tasks():
         return await asyncio.gather(run_turn("alice"), run_turn("bob"))
 
     assert asyncio.run(run_concurrently()) == ["alice", "bob"]
+
+
+def test_reset_tool_runtime_tolerates_token_from_another_context():
+    """A cancelled turn finalised in another context must not raise."""
+    token = set_tool_runtime(ToolRuntime(searcher=Mock(), username="alice"))
+    other_context = contextvars.copy_context()
+
+    other_context.run(reset_tool_runtime, token)
+
+    assert other_context.run(current_username) is None
+    # The original context can still restore its own runtime.
+    reset_tool_runtime(token)

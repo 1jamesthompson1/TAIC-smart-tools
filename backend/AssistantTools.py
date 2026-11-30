@@ -58,10 +58,20 @@ def set_tool_runtime(runtime: ToolRuntime) -> Token[ToolRuntime | None]:
 def reset_tool_runtime(token: Token[ToolRuntime | None]) -> None:
     """Restore the runtime that was active before ``set_tool_runtime``.
 
+    Tokens are bound to the context that created them. Async generators can be
+    finalised by a different asyncio task (for example when a streamed response
+    is cancelled), in which case resetting the token would raise ``ValueError``.
+    Clear the current context instead so an abandoned turn cannot leak its
+    runtime.
+
     Args:
         token: Token returned by ``set_tool_runtime``.
     """
-    _RUNTIME.reset(token)
+    try:
+        _RUNTIME.reset(token)
+    except ValueError:
+        logger.debug("Tool runtime token belongs to a different context; clearing")
+        _RUNTIME.set(None)
 
 
 def current_runtime() -> ToolRuntime:
