@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -541,6 +542,67 @@ def test_conversation_history_storage_round_trip():
     assert restored.to_gradio() == history.to_gradio()
 
 
+def test_storage_uses_canonical_entry_shape():
+    """New blobs store the same fields used by ChatEntry in memory."""
+    history = ConversationHistory([])
+    history.add_message("user", "Hello")
+    history.begin_turn()
+    history.start_tool_call(call_id="call_1", name="documentation", arguments="{}")
+    history.finish_tool_call(call_id="call_1", result="README")
+    history.finish_turn()
+
+    stored = history.to_storage()
+
+    for item in stored:
+        assert set(item) == {
+            "role",
+            "content",
+            "metadata",
+            "model_items",
+            "display_suffix",
+        }
+        assert isinstance(item["model_items"], list)
+        assert "display" not in item
+        assert "ai" not in item
+
+
+def test_completion_time_is_rendered_but_not_sent_to_model():
+    """Duration appears in the final display message, not the model input."""
+    history = ConversationHistory([])
+    history.add_message("user", "Hello")
+    history.begin_turn()
+    history.add_assistant_text("The answer.")
+    history.finish_turn()
+    history.set_completion_time(12.34)
+
+    display = history.to_gradio()[-1]
+    assert display["content"].endswith("⏱️ Completed in 12.3s")
+    assert history.to_model_items()[-1] == {
+        "role": "assistant",
+        "content": "The answer.",
+    }
+
+
+def test_storage_reads_legacy_flat_and_display_ai_entries():
+    """Old flat and display/ai blobs remain readable."""
+    history = ConversationHistory([
+        {"role": "user", "content": "Old flat message"},
+        {
+            "display": {"role": "assistant", "content": "Old display message"},
+            "ai": {"role": "assistant", "content": "Old display message"},
+        },
+    ])
+
+    assert [entry.content for entry in history] == [
+        "Old flat message",
+        "Old display message",
+    ]
+    assert history.to_gradio()[0] == {
+        "role": "user",
+        "content": "Old flat message",
+    }
+
+
 def test_history_merges_consecutive_reasoning_items():
     """Consecutive reasoning items share one card, with chunks merged."""
     history = ConversationHistory([])
@@ -561,6 +623,66 @@ def test_history_merges_consecutive_reasoning_items():
     assert len(thoughts) == 1
     assert thoughts[0].content == "First thought.\n\nSecond thought."
     assert thoughts[0].metadata["status"] == "done"
+
+
+def test_turn_keeps_reasoning_summary_parts_separate():
+    """Reasoning summary parts share an item ID but have distinct indices."""
+    history = ConversationHistory([])
+    history.add_message("user", "Hello")
+    history.begin_turn()
+    turn = AssistantTurn(
+        client=Mock(),
+        tools=[],
+        agent_id="test-agent",
+        model="test-model",
+        instructions="test",
+        history=history,
+        conversation_id="conversation-1",
+        username="tester",
+    )
+
+    for index, text in enumerate(("First summary.", "Second summary.")):
+        content = Content.from_text_reasoning(
+            id="rs_1",
+            text=text,
+            merge_mode="replace",
+            raw_representation=SimpleNamespace(
+                item_id="rs_1",
+                summary_index=index,
+                content_index=None,
+            ),
+        )
+        turn._apply_update(  # noqa: SLF001
+            SimpleNamespace(contents=[content], text=None),
+        )
+    history.finish_turn()
+
+    thoughts = [
+        entry
+        for entry in history
+        if entry.metadata is not None and entry.metadata.get("title") == "🧠 Reasoning"
+    ]
+    assert len(thoughts) == 1
+    assert thoughts[0].content == "First summary.\n\nSecond summary."
+
+
+def test_history_keeps_unrelated_reasoning_replacements():
+    """Missing item IDs must not overwrite separate reasoning summaries."""
+    history = ConversationHistory([])
+    history.add_message("user", "Hello")
+    history.begin_turn()
+
+    history.add_reasoning("First summary.", replace=True)
+    history.add_reasoning("Second summary.", replace=True)
+    history.finish_turn()
+
+    thoughts = [
+        entry
+        for entry in history
+        if entry.metadata is not None and entry.metadata.get("title") == "🧠 Reasoning"
+    ]
+    assert len(thoughts) == 1
+    assert thoughts[0].content == "First summary.\n\nSecond summary."
 
 
 def test_history_creates_reasoning_cards_around_tool_calls():

@@ -107,6 +107,25 @@ class TestGetDisplayVersion:
             assert Version.get_display_version() == "unknown-unknown"
 
 
+class TestGetEnvironmentName:
+    """Tests for the trace deployment environment name."""
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        ("environment", "expected"),
+        [
+            ({"DEPLOYMENT_SLOT": "dev"}, "dev"),
+            ({"WEBSITE_SLOT_NAME": "beta"}, "beta"),
+            ({"DEPLOYMENT_SLOT": "staging", "WEBSITE_SLOT_NAME": "dev"}, "staging"),
+            ({}, "local"),
+        ],
+    )
+    def test_environment_name(environment, expected):
+        """Test slot detection and local fallback."""
+        with patch.dict(os.environ, environment, clear=True):
+            assert Version.get_environment_name() == expected
+
+
 class TestIsValidSemver:
     """Tests for the semver format check."""
 

@@ -95,6 +95,9 @@ def setup_observability() -> bool:
         return _OBSERVABILITY_STATE["enabled"]
 
     _OBSERVABILITY_STATE["configured"] = True
+    logging.getLogger("azure.monitor.opentelemetry.exporter").setLevel(
+        logging.WARNING,
+    )
 
     os.environ.setdefault("OTEL_SERVICE_NAME", "taic-smart-assistant")
     os.environ.setdefault(

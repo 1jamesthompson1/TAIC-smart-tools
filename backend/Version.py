@@ -112,6 +112,20 @@ def get_deployment_slot() -> str:
     return slot.strip().lower()
 
 
+def get_environment_name() -> str:
+    """Return the deployment environment used in traces.
+
+    Returns:
+        str: Slot name (``dev``, ``beta``, ``staging``, ``production``), or
+        ``local`` when neither App Service environment variable is set.
+    """
+    return (
+        (os.getenv("DEPLOYMENT_SLOT") or os.getenv("WEBSITE_SLOT_NAME") or "local")
+        .strip()
+        .lower()
+    )
+
+
 def is_valid_semver(version: str) -> bool:
     """Check whether a version string is a plain semantic version.
 

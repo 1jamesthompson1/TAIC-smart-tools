@@ -38,10 +38,14 @@ Insights tracing.
 Tracing details:
 
 - Agent Framework emits native agent, model, and tool spans.
-
-- Agent Framework emits native agent, model, and tool spans.
-- A `taic.turn` span groups one user turn, including reasoning, model calls,
-  and tool calls, into a single trace.
+- The trace root span is named after the deployment environment
+  (`dev`, `beta`, `staging`, `production`, or `local`) and carries
+  `deployment.environment` and `service.version`.
+- A child `taic.turn` span groups one user turn, including reasoning, model
+  calls, and tool calls. It carries the GenAI attributes, including
+  `gen_ai.conversation.id`.
+- Child spans share the root `operation_Id`, so turns from one conversation can
+  be joined without any process-global state.
 - The agent ID is attached to the `invoke_agent` span, so traces can be
   registered as an external agent in Microsoft Foundry.
 - Prompt, model output, and tool content capture is always enabled, so the
@@ -98,6 +102,14 @@ Data persistence using Azure Storage:
 
 - **Blob Storage**: Conversation/search content
 - **Table Storage**: Metadata and indexes
+
+Conversation blobs use the same canonical fields as `ChatEntry` in memory
+(`role`, `content`, `metadata`, `model_items`, `display_suffix`). `to_gradio()`
+is the single conversion path to Gradio display messages. Legacy flat and
+`display`/`ai` blobs remain readable but are rewritten in the canonical shape
+on the next save. Each turn adds a display-only duration suffix such as
+`⏱️ Completed in 12.3s` to the final assistant message; the suffix is not sent
+back to the model.
 
 #### Version (`backend/Version.py`)
 Version management and compatibility checking.

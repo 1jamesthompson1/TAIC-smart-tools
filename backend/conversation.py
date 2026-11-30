@@ -5,7 +5,8 @@ or Agent Framework imports:
 
 - ``to_gradio`` adapts it to Gradio's Chatbot values.
 - ``to_model_items`` adapts it to the flattened Responses-style item list.
-- ``to_storage`` / ``from_storage`` preserve the existing Blob JSON shape.
+- ``to_storage`` / ``from_storage`` use the canonical entry shape in Blob
+  JSON and still read legacy ``display``/``ai`` and pre-0.3 blobs.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ class ChatEntry:
     content: str
     metadata: dict[str, Any] | None = None
     model_items: list[dict[str, Any]] = field(default_factory=list)
+    display_suffix: str | None = None
 
     def to_gradio(self) -> dict[str, Any]:
         """Convert the entry to a Gradio ChatMessage-compatible dict.
@@ -30,39 +32,40 @@ class ChatEntry:
         Returns:
             dict[str, Any]: Gradio message dict.
         """
+        content = self.content
+        if self.display_suffix:
+            content = (
+                f"{content}\n\n{self.display_suffix}"
+                if content
+                else self.display_suffix
+            )
         message: dict[str, Any] = {
             "role": self.role,
-            "content": self.content,
+            "content": content,
         }
         if self.metadata is not None:
             message["metadata"] = self.metadata
         return message
 
     def to_storage(self) -> dict[str, Any]:
-        """Convert the entry to the persisted display/ai shape.
+        """Serialise the canonical entry format.
+
+        The same fields are used in memory and in Blob JSON. Legacy
+        ``display``/``ai`` blobs are still accepted by :meth:`from_storage`.
 
         Returns:
-            dict[str, Any]: JSON-serializable entry.
+            dict[str, Any]: JSON-serialisable entry.
         """
-        display: dict[str, Any] = {
+        return {
             "role": self.role,
             "content": self.content,
+            "metadata": self.metadata,
+            "model_items": list(self.model_items),
+            "display_suffix": self.display_suffix,
         }
-        if self.metadata is not None:
-            display["metadata"] = self.metadata
-
-        if self.model_items:
-            ai: dict[str, Any] | list[dict[str, Any]] = (
-                self.model_items[0]
-                if len(self.model_items) == 1
-                else list(self.model_items)
-            )
-        else:
-            ai = {"role": self.role, "content": self.content}
-        return {"display": display, "ai": ai}
 
     @classmethod
-    def from_storage(cls, data: dict[str, Any]) -> ChatEntry:
+    def from_storage(cls, data: dict[str, Any]) -> ChatEntry:  # noqa: C901
         """Build an entry from either current or pre-0.3 persisted data.
 
         Args:
@@ -79,15 +82,24 @@ class ChatEntry:
             msg = f"Conversation message must be a dict, got {type(data).__name__}"
             raise TypeError(msg)
 
-        # Pre-0.3 format: {"role": ..., "content": ..., "metadata": ...}
+        # Canonical format and pre-0.3 flat format both use role/content.
         if "display" not in data:
             role = data.get("role")
             content = data.get("content")
             if role is None or content is None:
                 msg = "Flat conversation message must have role and content"
                 raise ValueError(msg)
-            metadata = _normalise_metadata(data.get("metadata"))
-            return cls(role=str(role), content=str(content), metadata=metadata)
+            model_items = data.get("model_items", [])
+            if not isinstance(model_items, list):
+                msg = "Conversation message 'model_items' must be a list"
+                raise TypeError(msg)
+            return cls(
+                role=str(role),
+                content=str(content),
+                metadata=_normalise_metadata(data.get("metadata")),
+                model_items=[item for item in model_items if isinstance(item, dict)],
+                display_suffix=_optional_string(data.get("display_suffix")),
+            )
 
         display = data.get("display")
         if not isinstance(display, dict):
@@ -115,6 +127,7 @@ class ChatEntry:
             content=str(content),
             metadata=_normalise_metadata(display.get("metadata")),
             model_items=model_items,
+            display_suffix=_optional_string(display.get("display_suffix")),
         )
 
 
@@ -132,6 +145,35 @@ def _normalise_metadata(metadata: Any) -> dict[str, Any] | None:
     if isinstance(metadata, dict):
         return metadata
     return {"title": str(metadata)}
+
+
+def _optional_string(value: Any) -> str | None:
+    """Return a string value or None.
+
+    Args:
+        value: Stored value.
+
+    Returns:
+        str | None: String value, or None for empty/non-string input.
+    """
+    return str(value) if value is not None else None
+
+
+def _is_reasoning_replacement(existing: str, incoming: str) -> bool:
+    """Return whether new reasoning text is a replacement for existing text.
+
+    Args:
+        existing: Text already accumulated for the reasoning item.
+        incoming: Replacement text from the provider.
+
+    Returns:
+        bool: True when the incoming text extends or rewrites the same item.
+    """
+    current = existing.strip()
+    replacement = incoming.strip()
+    if not current or not replacement:
+        return True
+    return replacement.startswith(current) or current.startswith(replacement)
 
 
 class ConversationHistory:
@@ -153,6 +195,7 @@ class ConversationHistory:
         self._reasoning_entry: ChatEntry | None = None
         self._reasoning_items: dict[str, str] = {}
         self._reasoning_order: list[str] = []
+        self._reasoning_seq = 0
         self._activity_id: str | None = None
         self._activity_parent: ChatEntry | None = None
         self._activity_seq = 0
@@ -205,11 +248,24 @@ class ConversationHistory:
             ChatEntry(role=role, content=content, metadata=metadata),
         )
 
+    def set_completion_time(self, seconds: float) -> None:
+        """Add the turn duration to the final assistant message.
+
+        Args:
+            seconds: Elapsed turn time in seconds.
+        """
+        elapsed = max(0.0, seconds)
+        for entry in reversed(self.entries):
+            if entry.role == "assistant" and entry.metadata is None:
+                entry.display_suffix = f"⏱️ Completed in {elapsed:.1f}s"
+                return
+
     def begin_turn(self) -> None:
         """Reset per-turn display state before streaming a response."""
         self._reasoning_entry = None
         self._reasoning_items = {}
         self._reasoning_order = []
+        self._reasoning_seq = 0
         self._activity_id = None
         self._activity_parent = None
         self._activity_seq = 0
@@ -248,11 +304,20 @@ class ConversationHistory:
             self._reasoning_order = []
             self.entries.append(self._reasoning_entry)
 
-        if key not in self._reasoning_items:
-            self._reasoning_order.append(key)
         if replace:
+            existing = self._reasoning_items.get(key)
+            if existing and not _is_reasoning_replacement(existing, text):
+                # Some providers omit item IDs for separate reasoning summaries.
+                # If a replace payload is unrelated to the current text, treat it
+                # as a new consecutive item instead of overwriting the old one.
+                self._reasoning_seq += 1
+                key = f"{key}#{self._reasoning_seq}"
+            if key not in self._reasoning_items:
+                self._reasoning_order.append(key)
             self._reasoning_items[key] = text
         else:
+            if key not in self._reasoning_items:
+                self._reasoning_order.append(key)
             self._reasoning_items[key] = self._reasoning_items.get(key, "") + text
 
         self._reasoning_entry.content = "\n\n".join(

@@ -283,6 +283,8 @@ def search(  # noqa: PLR0913, PLR0917
 ) -> str:
     """Search the all_document_types table (~145k rows) containing safety issues, recommendations, report sections, and summaries from TAIC, ATSB, and TSB.
 
+    This is either FTS (keyword) or vector (semantic) search. Use search_type="fts" for keyword matches, search_type="vector" for semantic similarity.
+
     Use query="" (empty string) for filter-only searches — this returns all results matching the filters without a text relevance ranking.
 
     Document types:
@@ -1019,7 +1021,7 @@ def delegate_analysis(
         tool_name = tc.get("name", "")
         tool_args = dict(tc.get("arguments", {}))
         tool = _tool_by_name(tool_name)
-        token = set_tool_runtime(runtime)
+        runtime_token = set_tool_runtime(runtime)
         try:
             if not tool:
                 output = f"Error: Unknown tool '{tool_name}'"
@@ -1033,7 +1035,7 @@ def delegate_analysis(
                 except Exception as e:  # noqa: BLE001
                     output = f"Error executing {tool_name}: {e}"
         finally:
-            reset_tool_runtime(token)
+            reset_tool_runtime(runtime_token)
         return i, tool_name, tool_args, output
 
     with ThreadPoolExecutor(max_workers=len(calls)) as executor:

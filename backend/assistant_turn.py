@@ -11,13 +11,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from agent_framework import Agent, Content, Message
 from agent_framework.openai import OpenAIChatClient, OpenAIChatOptions
 from opentelemetry import trace as otel_trace
+from opentelemetry.context import Context
 from opentelemetry.trace import Status, StatusCode
+
+from .Version import get_display_version, get_environment_name
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
@@ -39,6 +43,32 @@ def _hash_identifier(value: str | None) -> str:
     if not value:
         return "anonymous"
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def _reasoning_item_id(content: Any) -> str | None:
+    """Return the provider reasoning item ID for a streamed content chunk.
+
+    Args:
+        content: MAF content item.
+
+    Returns:
+        str | None: Stable reasoning item ID, if the provider supplied one.
+    """
+    item_id = getattr(content, "id", None)
+    raw = getattr(content, "raw_representation", None)
+    raw_item_id = getattr(raw, "item_id", None) or getattr(raw, "id", None)
+    base_id = item_id or raw_item_id
+    if not base_id:
+        return None
+
+    # A reasoning item can contain multiple summary/content parts. OpenAI uses
+    # one item_id for all parts, so include the part index in our display key.
+    part_index = getattr(raw, "summary_index", None)
+    if part_index is None:
+        part_index = getattr(raw, "content_index", None)
+    if part_index is None:
+        return str(base_id)
+    return f"{base_id}:{part_index}"
 
 
 class AssistantTurn:
@@ -186,7 +216,7 @@ class AssistantTurn:
                 if text:
                     self.history.add_reasoning(
                         text,
-                        item_id=getattr(content, "id", None),
+                        item_id=_reasoning_item_id(content),
                         replace=getattr(content, "merge_mode", None) == "replace",
                     )
                     changed = True
@@ -261,6 +291,7 @@ class AssistantTurn:
         Yields:
             ConversationHistory: Updated conversation history.
         """
+        started = time.perf_counter()
         self.history.begin_turn()
         with self._turn_span() as span:
             try:
@@ -278,6 +309,7 @@ class AssistantTurn:
                     f"I hit an error while working on that request: {e}",
                 )
             self.history.finish_turn()
+            self.history.set_completion_time(time.perf_counter() - started)
             yield self.history
 
     @contextmanager
@@ -288,13 +320,20 @@ class AssistantTurn:
             Any: The active OpenTelemetry span.
         """
         tracer = otel_trace.get_tracer("taic.assistant")
-        with tracer.start_as_current_span("taic.turn") as span:
-            span.set_attribute("gen_ai.operation.name", "chat")
-            span.set_attribute("gen_ai.agent.name", "TAIC assistant")
-            span.set_attribute("gen_ai.agent.id", self.agent_id)
-            span.set_attribute("gen_ai.provider.name", "openai")
-            span.set_attribute("gen_ai.conversation.id", self.conversation_id or "")
-            span.set_attribute("enduser.pseudo.id", _hash_identifier(self.username))
-            span.set_attribute("taic.history.length", self.history_length)
-            span.set_attribute("taic.model", self.model)
-            yield span
+        environment = get_environment_name()
+        version = get_display_version()
+        # Start a new trace for the turn so App Insights operation_Name is
+        # the deployment environment rather than the Gradio HTTP route.
+        with tracer.start_as_current_span(environment, context=Context()) as root:
+            root.set_attribute("deployment.environment", environment)
+            root.set_attribute("service.version", version)
+            with tracer.start_as_current_span("taic.turn") as span:
+                span.set_attribute("gen_ai.operation.name", "chat")
+                span.set_attribute("gen_ai.agent.name", "TAIC assistant")
+                span.set_attribute("gen_ai.agent.id", self.agent_id)
+                span.set_attribute("gen_ai.provider.name", "openai")
+                span.set_attribute("gen_ai.conversation.id", self.conversation_id or "")
+                span.set_attribute("enduser.pseudo.id", _hash_identifier(self.username))
+                span.set_attribute("taic.history.length", self.history_length)
+                span.set_attribute("taic.model", self.model)
+                yield span
