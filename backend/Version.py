@@ -100,15 +100,13 @@ def get_deployment_slot() -> str:
     """Get the current Azure App Service deployment slot name.
 
     App Service automatically sets WEBSITE_SLOT_NAME for every slot
-    ("production" for the main site, otherwise the slot name). The
-    DEPLOYMENT_SLOT env var is honoured as an override (e.g. for local dev).
+    ("production" for the main site, otherwise the slot name). Local runs use
+    ``local`` when the platform variable is absent.
 
     Returns:
-        The slot name in lowercase, or "production" if unknown.
+        The slot name in lowercase, or "local" if unknown.
     """
-    slot = (
-        os.getenv("DEPLOYMENT_SLOT") or os.getenv("WEBSITE_SLOT_NAME") or "production"
-    )
+    slot = os.getenv("WEBSITE_SLOT_NAME") or "local"
     return slot.strip().lower()
 
 
@@ -119,11 +117,7 @@ def get_environment_name() -> str:
         str: Slot name (``dev``, ``beta``, ``staging``, ``production``), or
         ``local`` when neither App Service environment variable is set.
     """
-    return (
-        (os.getenv("DEPLOYMENT_SLOT") or os.getenv("WEBSITE_SLOT_NAME") or "local")
-        .strip()
-        .lower()
-    )
+    return (os.getenv("WEBSITE_SLOT_NAME") or "local").strip().lower()
 
 
 def is_valid_semver(version: str) -> bool:
@@ -150,6 +144,14 @@ def get_display_version() -> str:
         The version string to display to users.
     """
     slot = get_deployment_slot()
+    if slot == "local":
+        branch = os.getenv("GIT_BRANCH") or ""
+        commit = os.getenv("GIT_COMMIT") or os.getenv("COMMIT_HASH") or ""
+        if branch and commit:
+            return f"local-{branch}-{commit[:8]}"
+        if branch:
+            return f"local-{branch}"
+        return "local"
     if slot not in {"dev", "beta"}:
         return get_current_version()
     branch = os.getenv("GIT_BRANCH") or "unknown"

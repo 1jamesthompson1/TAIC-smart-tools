@@ -78,20 +78,40 @@ cp .env.example .env
 
 Login to Azure CLI with `az login` and ensure you have appropriate access to the resources needed.
 
-4. **Run the app locally**
+4. **Build the admin frontend (optional)**
+
+`working_files/dev.py` installs and builds the admin frontend automatically on
+startup. To build it manually or for production:
 
 ```bash
-# Development mode with auto-reload (app + docs)
+cd frontend
+npm ci
+npm run build
+cd ..
+```
+
+FastAPI serves `frontend/dist` at `/admin`. For frontend hot reload, run
+`VITE_API_TARGET=http://localhost:7860 npm run dev` in `frontend/` and open
+`http://localhost:5173/admin`.
+
+5. **Run the app locally**
+
+```bash
+# Development mode with auto-reload (app + docs).
+# Automatically uses the next free port if 7860 is busy.
 uv run working_files/dev.py
+# Start from a different port instead
+uv run working_files/dev.py --port 7861
 
 # Or run just the app
 uv run uvicorn app:app --host localhost --port 7860 --reload --timeout-graceful-shutdown 2
 ```
 
-5. **Access the application**
-- Open your browser to `http://localhost:7860`
-- Documentation: `http://localhost:7860/documentation`
-- For the tools interface: `http://localhost:7860/tools`
+6. **Access the application**
+- Open the URL printed by the dev server (normally `http://localhost:7860`)
+- Documentation: the printed URL with `/documentation`
+- Tools interface: the printed URL with `/tools`
+- Admin console: the printed URL with `/admin` (requires `ADMIN_USERS`)
 
 ### Development Workflow
 

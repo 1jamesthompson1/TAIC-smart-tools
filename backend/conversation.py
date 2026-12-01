@@ -231,6 +231,15 @@ class ConversationHistory:
         """Return an entry by index or slice."""
         return self.entries[index]
 
+    @property
+    def user_message_count(self) -> int:
+        """Number of user messages in the history.
+
+        Returns:
+            int: Count of user-role entries.
+        """
+        return sum(1 for entry in self.entries if entry.role == "user")
+
     def add_message(
         self,
         role: str,

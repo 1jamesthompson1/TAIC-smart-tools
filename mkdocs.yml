@@ -91,6 +91,8 @@ nav:
   - Developer Guide:
       - Getting Started: developer-guide/getting-started.md
       - Architecture: developer-guide/architecture.md
+      - Frontend Architecture: developer-guide/frontend-architecture.md
+      - Conversation Owner Migration: developer-guide/owner-migration.md
       - Contributing: developer-guide/contributing.md
   - API Reference:
       - Overview: api/index.md

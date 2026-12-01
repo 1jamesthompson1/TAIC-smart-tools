@@ -17,3 +17,9 @@ coverage.xml
 
 # MkDocs build output
 site/
+# Frontend build output
+frontend/node_modules/
+frontend/dist/
+
+# TypeScript build info
+frontend/*.tsbuildinfo

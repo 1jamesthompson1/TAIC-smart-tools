@@ -7,6 +7,7 @@ This guide will help you set up a local development environment for TAIC Smart T
 - Linux or WSL (Windows Subsystem for Linux)
 - Python 3.11 or 3.12
 - Git
+- Node.js 22+ and npm (for the admin frontend)
 - Azure CLI
 - AzCopy
 
@@ -65,18 +66,54 @@ cp .env.example .env
 
 You then need to login to Azure CLI with `az login` and ensure you have appropriate access to the resources needed.
 
-### 6. Run the Application
+### 6. Admin Frontend
+
+`uv run working_files/dev.py` installs frontend dependencies when needed and
+builds the admin SPA automatically before starting FastAPI. To build it manually
+or for production:
+
+```bash
+cd frontend
+npm ci
+npm run build
+cd ..
+```
+
+FastAPI serves the compiled admin SPA from `frontend/dist`. For frontend hot
+reload, run Vite separately and point it at the dev server:
+
+```bash
+cd frontend
+VITE_API_TARGET=http://localhost:7860 npm run dev
+```
+
+Open `http://localhost:5173/admin` during frontend development.
+
+### 7. Run the Application
 
 ```bash
 uv run working_files/dev.py
 ```
 
-This will start both the webapp and the mkdocs documentation server with live reload. Access the webapp at `http://localhost:7860` and the docs at `http://localhost:7860/documentation`.
+This will start both the webapp and the mkdocs documentation server with live reload. It automatically uses the next free port if 7860 is already in use, and prints the selected URL. To start from a different port, use `uv run working_files/dev.py --port 7861`.
 
-### 7. Access the Application
+### 8. Access the Application
 
-- Main interface: `http://localhost:7860`
-- Tools interface: `http://localhost:7860/tools`
+Use the URL printed by the dev server (normally `http://localhost:7860`).
+
+- Main interface: printed URL
+- Tools interface: printed URL + `/tools`
+- Admin console: printed URL + `/admin` (requires a built `frontend/dist` and `ADMIN_USERS`)
+- Local app version: `local-<branch>-<commit>` (set by `WEBSITE_SLOT_NAME=local`)
+
+The admin console is allowlisted by `ADMIN_USERS` in `.env`, for example
+`ADMIN_USERS=admin@example.com`. For local `DEV=true` + `NO_LOGIN=true` runs,
+`DEV_USERNAME` must match an entry in `ADMIN_USERS`, for example:
+
+```bash
+DEV_USERNAME=james.thompson@taic.org.nz
+ADMIN_USERS=james.thompson@taic.org.nz
+```
 
 ## Development Workflow
 

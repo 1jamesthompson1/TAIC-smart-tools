@@ -1,0 +1,194 @@
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { apiFetch } from "../api";
+import { decimal, money, number, text } from "../format";
+import type { ConversationRow, DashboardStats } from "../types";
+
+interface VersionUsage {
+  version: string;
+  conversations: number;
+}
+
+interface Overview {
+  stats: DashboardStats;
+  recent_conversations: ConversationRow[];
+  versions: VersionUsage[];
+  selected_version: string;
+  trace_error: string;
+}
+
+export function DashboardPage() {
+  const [data, setData] = useState<Overview | null>(null);
+  const [error, setError] = useState("");
+  const [includeAdmins, setIncludeAdmins] = useState(false);
+  const [selectedVersion, setSelectedVersion] = useState("");
+
+  useEffect(() => {
+    setError("");
+    const params = new URLSearchParams({
+      include_admins: includeAdmins ? "true" : "false",
+    });
+    if (selectedVersion) params.set("app_version", selectedVersion);
+    apiFetch<Overview>(`/overview?${params.toString()}`)
+      .then(setData)
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
+  }, [includeAdmins, selectedVersion]);
+
+  if (error) return <div className="notice error-text">{error}</div>;
+  if (!data) return <div className="empty">Loading overview…</div>;
+
+  const stats = data.stats;
+  return (
+    <>
+      <h1>Usage overview</h1>
+      <div className="dashboard-subtitle">
+        <p className="subtitle">
+          Live totals from conversation, search, and trace data.
+        </p>
+        <div className="dashboard-filters">
+          <label className="field">
+            <span>App version</span>
+            <select
+              value={selectedVersion}
+              onChange={(event) => setSelectedVersion(event.target.value)}
+            >
+              <option value="">All versions</option>
+              {(data?.versions ?? []).map((version) => (
+                <option value={version.version} key={version.version}>
+                  {version.version} ({version.conversations})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={includeAdmins}
+              onChange={(event) => setIncludeAdmins(event.target.checked)}
+            />
+            Include admin accounts
+          </label>
+        </div>
+      </div>
+      {data.trace_error && (
+        <div className="notice">Trace cost is unavailable: {data.trace_error}</div>
+      )}
+      <div className="stats">
+        <Stat
+          label="Conversations · 30 days"
+          value={number(stats.conversations_30d)}
+          hint={`7 days: ${number(stats.conversations_7d)} · ${number(stats.conversations_active)} active total`}
+        />
+        <Stat
+          label="Usage API cost · 30 days"
+          value={money(stats.cost_30d)}
+          hint={`7 days: ${money(stats.cost_7d)} · ${number(stats.tokens_30d)} tokens`}
+        />
+        <Stat
+          label="Avg conversation cost · 30 days"
+          value={money(stats.avg_cost_30d)}
+          hint={`Across ${number(stats.conversations_with_usage)} conversations with traces`}
+        />
+        <Stat
+          label="Avg user messages · 30 days"
+          value={`${decimal(stats.avg_user_messages_30d)} msgs`}
+          hint={`7 days: ${decimal(stats.avg_user_messages_7d)} msgs`}
+        />
+        <Stat
+          label="Unique users · 30 days"
+          value={number(stats.users_30d)}
+          hint={`7 days: ${number(stats.users_7d)} · ${number(stats.users_total)} total`}
+        />
+        <Stat
+          label="Knowledge searches"
+          value={number(stats.searches_total)}
+          hint={`${number(stats.searches_7d)} in 7 days · ${number(stats.search_errors)} with errors`}
+        />
+      </div>
+
+      <div className="grid2">
+        <section className="panel">
+          <div className="panel-head">
+            <h2>Recent conversations</h2>
+            <Link to="/conversations">View all →</Link>
+          </div>
+          {data.recent_conversations.length ? (
+            <table>
+              <thead>
+                <tr>
+                  <th>Title</th>
+                  <th>User</th>
+                  <th>Messages</th>
+                  <th>Trace cost</th>
+                  <th>Updated</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.recent_conversations.map((row) => (
+                  <tr key={`${row.username}/${row.id}`}>
+                    <td>
+                      <Link to={`/conversations/${encodeURIComponent(row.username)}/${encodeURIComponent(row.id)}`}>
+                        {text(row.conversation_title || "Untitled")}
+                      </Link>
+                      <div className="mono muted small">{row.id}</div>
+                    </td>
+                    <td>{row.username}</td>
+                    <td>{number(row.message_count)}</td>
+                    <td>{money(row.trace_cost)}</td>
+                    <td className="muted small nowrap">{row.last_updated}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <div className="empty">No conversations yet.</div>
+          )}
+        </section>
+
+      </div>
+
+      <section className="panel">
+        <div className="panel-head">
+          <h2>Most active users</h2>
+          <span className="muted small">By active conversation count</span>
+        </div>
+        {stats.top_users.length ? (
+          <table>
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Conversations</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {stats.top_users.map(([username, count]) => (
+                <tr key={username}>
+                  <td>{username}</td>
+                  <td>{count}</td>
+                  <td>
+                    <Link to={`/conversations?username=${encodeURIComponent(username)}`}>
+                      View conversations →
+                    </Link>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <div className="empty">No active users yet.</div>
+        )}
+      </section>
+    </>
+  );
+}
+
+function Stat({ label, value, hint }: { label: string; value: string; hint: string }) {
+  return (
+    <div className="stat">
+      <div className="stat-label">{label}</div>
+      <div className="stat-value">{value}</div>
+      <div className="stat-hint">{hint}</div>
+    </div>
+  );
+}

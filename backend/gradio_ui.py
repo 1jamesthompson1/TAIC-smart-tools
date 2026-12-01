@@ -24,6 +24,7 @@ import gradio as gr
 import pandas as pd
 
 from . import Searching, Version
+from .admin.service import current_admin, is_admin_name
 from .conversation import ConversationHistory
 
 _log = logging.getLogger(__name__)
@@ -105,9 +106,18 @@ def get_welcome_message(request: gr.Request):
     Returns:
         Tuple of (username string, version info markdown string).
     """
+    admin_link = ""
+    try:
+        fastapi_request = request.request
+        if (
+            fastapi_request is not None and current_admin(fastapi_request) is not None
+        ) or is_admin_name(request.username):
+            admin_link = " • [Admin console](/admin)"
+    except Exception:  # noqa: BLE001 - the header must never break the page
+        _log.debug("Could not determine admin link visibility", exc_info=True)
     return (
         request.username,
-        f"**Data:** {get_services().searching.last_updated} • **App:** {Version.get_display_version()} • **DB:** {get_services().searching.db_version}",
+        f"**Data:** {get_services().searching.last_updated} • **App:** {Version.get_display_version()} • **DB:** {get_services().searching.db_version}{admin_link}",
     )
 
 

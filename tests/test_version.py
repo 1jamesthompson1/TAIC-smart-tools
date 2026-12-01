@@ -72,9 +72,10 @@ class TestGetDisplayVersion:
         [
             ("production", "0.8.1"),
             ("staging", "0.8.1"),
-            ("", "0.8.1"),
+            ("", "local-feature-branch-9f3ab12c"),
             ("dev", "feature-branch-9f3ab12c"),
             ("beta", "feature-branch-9f3ab12c"),
+            ("local", "local-feature-branch-9f3ab12c"),
         ],
     )
     def test_display_version_by_slot(slot, expected):
@@ -84,7 +85,7 @@ class TestGetDisplayVersion:
             patch.dict(
                 os.environ,
                 {
-                    "DEPLOYMENT_SLOT": slot,
+                    "WEBSITE_SLOT_NAME": slot,
                     "GIT_BRANCH": "feature-branch",
                     "GIT_COMMIT": "9f3ab12cdeadbeef",
                 },
@@ -99,7 +100,7 @@ class TestGetDisplayVersion:
         with (
             patch.dict(
                 os.environ,
-                {"DEPLOYMENT_SLOT": "dev", "GIT_BRANCH": "", "GIT_COMMIT": ""},
+                {"WEBSITE_SLOT_NAME": "dev", "GIT_BRANCH": "", "GIT_COMMIT": ""},
                 clear=True,
             ),
             patch("backend.Version.get_current_version", return_value="0.8.1"),
@@ -114,9 +115,9 @@ class TestGetEnvironmentName:
     @pytest.mark.parametrize(
         ("environment", "expected"),
         [
-            ({"DEPLOYMENT_SLOT": "dev"}, "dev"),
+            ({"WEBSITE_SLOT_NAME": "dev"}, "dev"),
             ({"WEBSITE_SLOT_NAME": "beta"}, "beta"),
-            ({"DEPLOYMENT_SLOT": "staging", "WEBSITE_SLOT_NAME": "dev"}, "staging"),
+            ({"WEBSITE_SLOT_NAME": "staging"}, "staging"),
             ({}, "local"),
         ],
     )

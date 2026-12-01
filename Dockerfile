@@ -1,3 +1,10 @@
+FROM node:22-bookworm-slim AS frontend
+WORKDIR /frontend
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 # Install the project into `/app`
@@ -38,6 +45,9 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 # Build documentation site
 RUN uv run mkdocs build --quiet
+
+# The admin SPA is built in the Node stage and served by FastAPI.
+COPY --from=frontend /frontend/dist /app/frontend/dist
 
 # Install necessary packages for Azure CLI and runtime dependencies
 RUN apt-get update && apt-get install -y \

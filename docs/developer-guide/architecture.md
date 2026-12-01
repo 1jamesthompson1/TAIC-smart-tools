@@ -5,8 +5,9 @@ High-level overview of TAIC Smart Tools architecture.
 ## Components
 
 ### Frontend
-- **Gradio UI**: User interface with chat and search interfaces
-- **FastAPI**: Backend API and routing layer
+- **React/TypeScript admin SPA**: Admin console served by FastAPI at `/admin`
+- **Gradio UI**: Current chat and knowledge-search interfaces at `/tools`
+- **FastAPI**: Backend API, admin JSON API, and routing layer
 
 ### Backend Modules
 
@@ -22,7 +23,8 @@ Manages AI conversations using Azure OpenAI and Microsoft Agent Framework. Key c
   stream progresses.
 - `AssistantTurn` (`backend/assistant_turn.py`): Owns one MAF run, maps stream
   updates into `ConversationHistory` mutations, and creates the `taic.turn`
-  trace span.
+  trace span. Token usage and trace IDs stay in Application Insights; they are
+  not copied into the conversation blob.
 
 Reasoning and tool cards are nested under one per-turn “Working” card using
 Gradio `metadata.id` / `parent_id`. Consecutive reasoning items share a single
@@ -89,6 +91,43 @@ pages. A small internal service container gives handlers access to the shared
 and Azure Storage, creates the long-lived `Searcher` and `Assistant`, then
 passes them to `mount_ui()`.
 
+#### Admin console (`frontend/` + `backend/admin/api.py`)
+A React/TypeScript SPA served by FastAPI at `/admin`, backed by the JSON API
+under `/api/admin`. Server-side data helpers live in
+`backend/admin/service.py`; there is no Jinja admin in the application. The
+console is available only to signed-in users listed in `ADMIN_USERS` (matched
+against OIDC `preferred_username`, `email`, UPN, or name).
+
+- **Overview**: conversation, message, user, search, error, token, and API-cost
+  totals, plus recent conversations and errors.
+- **Conversations**: search/filter across all users, inspect a conversation
+  transcript with collapsible reasoning and tool calls, view trace IDs, token
+  usage and list-price cost, download raw JSON, soft-delete/restore, or
+  permanently purge.
+- **Searches**: review knowledge searches and surface failures.
+- **Errors**: review persisted assistant/search errors with tracebacks and
+  mark them resolved.
+
+All mutating API routes require the session CSRF token from
+`/api/admin/session`. Admin views and mutations are written to the application
+log with the admin identity and target record. FastAPI serves the compiled SPA
+from `frontend/dist`; during frontend development, Vite serves the SPA and
+proxies `/api`, `/login`, and `/logout` back to FastAPI.
+
+`backend/admin/telemetry.py` queries Application Insights by
+`gen_ai.conversation.id`. Conversation detail shows each `taic.turn` trace,
+its span ID, and the token usage from the matching `invoke_agent` span.
+The same module turns those provider token counts into list-price cost
+using the public GPT-6 Luna rates. Nothing is written back to the
+conversation blob or Table Storage; telemetry is the source of truth.
+
+The querying identity needs **Monitoring Reader** on the Application Insights
+resource (locally, the `az login` user; in production, the app's managed
+identity). The connection string must contain `ApplicationId`. Query results
+are cached briefly in process memory. App Insights retention limits how far
+back the admin console can look; export to a longer-retention destination if
+cost history must be kept beyond that window.
+
 #### Searching (`backend/Searching.py`)
 Vector-based semantic search with LanceDB. Key classes:
 
@@ -101,7 +140,9 @@ Vector-based semantic search with LanceDB. Key classes:
 Data persistence using Azure Storage:
 
 - **Blob Storage**: Conversation/search content
-- **Table Storage**: Metadata and indexes
+- **Table Storage**: Conversation and search metadata, indexes, and
+  user-message counts. Token usage, cost, traces, and application exceptions
+  are not persisted here; they come from Application Insights.
 
 Conversation blobs use the same canonical fields as `ChatEntry` in memory
 (`role`, `content`, `metadata`, `model_items`, `display_suffix`). `to_gradio()`
@@ -112,12 +153,18 @@ on the next save. Each turn adds a display-only duration suffix such as
 back to the model.
 
 #### Version (`backend/Version.py`)
-Version management and compatibility checking.
+Version management and compatibility checking. Local development uses
+`WEBSITE_SLOT_NAME=local` and is displayed as `local`, or
+`local-<branch>-<commit>` when `working_files/dev.py` supplies git metadata.
+The admin usage overview can filter by this stored app version and shows a
+per-version conversation/user breakdown.
 
 ## Technology Stack
 
-- **Python 3.11-3.12**: Runtime
-- **Gradio + FastAPI**: UI and API framework
+- **Python 3.11-3.12**: Backend runtime
+- **FastAPI**: JSON API and application server
+- **React + TypeScript + Vite**: Admin frontend
+- **Gradio**: Transitional chat/search UI
 - **Microsoft Agent Framework**: Agent loop, tool execution, and streaming
 - **Azure OpenAI**: Language model (Can be any AI model on Azure AI foundry)
 - **Azure Monitor Application Insights**: Agent traces and observability
@@ -127,6 +174,9 @@ Version management and compatibility checking.
 
 ## Deployment
 
-- Dockerized application
+- One Docker image containing the Python backend, compiled React admin, Gradio
+  UI, and documentation site
+- FastAPI serves `/api`, `/admin`, `/tools`, and `/documentation` from one
+  origin; see [Frontend Architecture](frontend-architecture.md)
 - Environment-based configuration  
 - Azure-hosted services

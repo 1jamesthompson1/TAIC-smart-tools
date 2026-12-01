@@ -12,6 +12,7 @@ import uvicorn
 from authlib.integrations.starlette_client import OAuth, OAuthError
 from azure.data.tables import TableServiceClient
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse
 from starlette.config import Config
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import RedirectResponse
@@ -19,6 +20,8 @@ from starlette.staticfiles import StaticFiles
 from starlette.status import HTTP_302_FOUND
 
 from backend import Assistant, Searching, Storage
+from backend.admin import api as admin_api
+from backend.admin.service import UserIdentityError, user_identity
 from backend.AzureAI import setup_observability
 from backend.gradio_ui import is_dev_mode, mount_ui
 
@@ -195,12 +198,14 @@ app.add_middleware(SessionMiddleware, secret_key=SECRET_KEY)
 
 # Dependency to get the current user
 def get_user(request: Request):
-    """Get the current user from the session, or a dev username in no-login mode.
+    """Get the current user's email address from the session.
 
-    Developer no-login mode: return a dev username and set session.
+    Developer no-login mode: return DEV_USERNAME and set the session. The
+    identity must be a valid email; missing email claims are treated as an
+    authentication error rather than falling back to a display name.
 
     Returns:
-        str: Username of the current user.
+        str: Email address of the current user.
 
     Raises:
         HTTPException: If user is not authenticated (redirects to login).
@@ -215,12 +220,22 @@ def get_user(request: Request):
             )
         dev_username = os.getenv("DEV_USERNAME", "devuser")
         # Try to ensure session user is available for code paths that read it
-        request.session["user"] = {"name": dev_username}
-        return dev_username
+        request.session["user"] = {
+            "name": dev_username,
+            "preferred_username": dev_username,
+            "email": dev_username,
+        }
+        try:
+            return user_identity(request.session["user"])
+        except UserIdentityError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     user = request.session.get("user")
     if user:
-        return user["name"]
+        try:
+            return user_identity(user)
+        except UserIdentityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
     raise HTTPException(
         status_code=HTTP_302_FOUND,
         detail="Not authenticated",
@@ -317,6 +332,46 @@ app = mount_ui(
     knowledge_search_store=knowledge_search_store,
     static_path=static_path,
 )
+
+app = admin_api.mount_admin_api(
+    app,
+    conversation_store=conversation_store,
+    knowledge_search_store=knowledge_search_store,
+)
+
+# Serve the compiled React admin from the same FastAPI process. During local
+# frontend development Vite proxies /api back here instead.
+frontend_dist = Path(__file__).parent / "frontend" / "dist"
+if (frontend_dist / "assets").is_dir():
+    app.mount(
+        "/admin/assets",
+        StaticFiles(directory=frontend_dist / "assets"),
+        name="admin-assets",
+    )
+
+
+@app.get("/admin", include_in_schema=False)
+@app.get("/admin/{path:path}", include_in_schema=False)
+def admin_spa(path: str = ""):  # noqa: ARG001
+    """Serve the admin SPA shell.
+
+    Args:
+        path: Client-side route path.
+
+    Returns:
+        FileResponse | HTMLResponse: SPA shell or a build-instruction page.
+    """
+    index = frontend_dist / "index.html"
+    if index.is_file():
+        return FileResponse(
+            index,
+            headers={"Cache-Control": "no-cache"},
+        )
+    return HTMLResponse(
+        "The admin frontend has not been built. Run `npm install && npm run build` in frontend/.",
+        status_code=503,
+    )
+
 
 if __name__ == "__main__":
     uvicorn.run(app)

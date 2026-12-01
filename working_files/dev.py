@@ -1,13 +1,18 @@
 """Development server for TAIC Smart Tools.
 
-Runs both the FastAPI/Gradio app and auto-rebuilds documentation when files change.
+Builds the admin frontend, runs the FastAPI/Gradio app, and auto-rebuilds
+documentation when files change.
 
 Usage:
-    uv run working_files/dev.py
+    uv run working_files/dev.py [--port PORT]
 """
 
+import argparse
+import errno
 import logging
+import os
 import shutil
+import socket
 import subprocess  # noqa: S404
 import time
 from pathlib import Path
@@ -17,6 +22,10 @@ from watchdog.observers import Observer
 
 logging.basicConfig(format="%(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+MAX_PORT = 65535
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = PROJECT_ROOT / "frontend"
 
 
 def resolve_executable(name: str) -> str:
@@ -36,6 +45,164 @@ def resolve_executable(name: str) -> str:
         msg = f"Executable not found: {name}"
         raise FileNotFoundError(msg)
     return path
+
+
+def _can_bind(port: int, family: int, address: str) -> bool:
+    """Return whether a socket can bind to one address/port pair.
+
+    Args:
+        port: Port to test.
+        family: Socket address family.
+        address: Host address to bind.
+
+    Returns:
+        bool: True when the port is free on that address.
+    """
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.bind((address, port))
+    except OSError as exc:
+        # Treat "address family unavailable" as free: uvicorn could not bind
+        # that address either (for example when IPv6 is disabled).
+        return exc.errno not in {errno.EADDRINUSE, errno.EACCES}
+    finally:
+        sock.close()
+    return True
+
+
+def is_port_available(port: int) -> bool:
+    """Return whether ``port`` is free on localhost.
+
+    Both IPv4 and IPv6 loopback addresses are checked so the result matches
+    whichever address uvicorn selects for ``--host localhost``.
+
+    Args:
+        port: Port to test.
+
+    Returns:
+        bool: True when the port can be bound.
+    """
+    try:
+        addresses = socket.getaddrinfo(
+            "localhost",
+            port,
+            type=socket.SOCK_STREAM,
+        )
+    except OSError:
+        return False
+
+    checked: set[tuple[int, str]] = set()
+    for family, _type, _proto, _canonname, sockaddr in addresses:
+        address = str(sockaddr[0])
+        key = (family, address)
+        if key in checked:
+            continue
+        checked.add(key)
+        if not _can_bind(port, family, address):
+            return False
+    return True
+
+
+def choose_port(start_port: int, *, attempts: int = 20) -> int:
+    """Return the first free port at or after ``start_port``.
+
+    Args:
+        start_port: Preferred port.
+        attempts: Number of consecutive ports to try.
+
+    Returns:
+        int: First available port.
+
+    Raises:
+        ValueError: If the port range is invalid.
+        RuntimeError: If no port in the range is available.
+    """
+    if not 1 <= start_port <= MAX_PORT:
+        msg = f"Port must be between 1 and {MAX_PORT}, got {start_port}"
+        raise ValueError(msg)
+
+    last_port = min(start_port + attempts - 1, MAX_PORT)
+    for port in range(start_port, last_port + 1):
+        if is_port_available(port):
+            return port
+
+    msg = (
+        f"No free port found between {start_port} and {last_port}. "
+        "Stop another process or pass a different --port."
+    )
+    raise RuntimeError(msg)
+
+
+def _git_metadata() -> None:
+    """Set local version metadata for the child app when git is available."""
+    git = shutil.which("git")
+    if not git:
+        return
+    try:
+        branch = subprocess.check_output(  # noqa: S603
+            [git, "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=PROJECT_ROOT,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        commit = subprocess.check_output(  # noqa: S603
+            [git, "rev-parse", "HEAD"],
+            cwd=PROJECT_ROOT,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return
+    if branch:
+        os.environ.setdefault("GIT_BRANCH", branch)
+    if commit:
+        os.environ.setdefault("GIT_COMMIT", commit)
+
+
+def build_frontend() -> None:
+    """Build the admin SPA into ``frontend/dist``.
+
+    Installs frontend dependencies when ``node_modules`` is missing, then runs
+    the production Vite build. FastAPI serves the resulting files from
+    ``/admin``.
+
+    Raises:
+        RuntimeError: If dependency installation or the build fails.
+    """
+    if not (FRONTEND_DIR / "package.json").is_file():
+        logger.info("No frontend/package.json; skipping admin build.")
+        return
+
+    npm = resolve_executable("npm")
+    if not (FRONTEND_DIR / "node_modules").is_dir():
+        logger.info("📦 Installing admin frontend dependencies...")
+        install = subprocess.run(  # noqa: S603
+            [npm, "ci"],
+            cwd=FRONTEND_DIR,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if install.returncode != 0:
+            detail = (install.stderr or install.stdout or "").strip()
+            msg = f"npm ci failed in {FRONTEND_DIR}: {detail}"
+            raise RuntimeError(msg)
+
+    logger.info("🧱 Building admin frontend...")
+    build = subprocess.run(  # noqa: S603
+        [npm, "run", "build"],
+        cwd=FRONTEND_DIR,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if build.returncode != 0:
+        detail = (build.stderr or build.stdout or "").strip()
+        msg = f"npm run build failed in {FRONTEND_DIR}: {detail}"
+        raise RuntimeError(msg)
+    logger.info("✅ Admin frontend built.")
 
 
 class DocsRebuilder(FileSystemEventHandler):
@@ -180,22 +347,65 @@ def start_docs_watcher():
     return observer, event_handler
 
 
-def main():
+def _report_app_process_exit(app_process, port: int) -> None:
+    """Log why the application process stopped."""
+    _, stderr = app_process.communicate()
+    stderr = stderr or ""
+
+    if "Address already in use" in stderr or "OSError" in stderr:
+        logger.error(
+            "\n❌ Cannot start application - Port %s is already in use!",
+            port,
+        )
+        logger.error("   Choose a different port with --port.")
+        if stderr:
+            logger.error("\n   Error details:\n%s", stderr)
+    else:
+        logger.error("\n❌ Application process ended unexpectedly")
+
+
+def main(port: int = 7860):  # noqa: C901, PLR0915
     """Start all development services.
+
+    Args:
+        port: Preferred port. The next free port is used when this one is busy.
 
     Raises:
         SystemExit: If the documentation build or app startup fails.
     """
+    _git_metadata()
+    requested_port = port
+    try:
+        port = choose_port(port)
+    except (ValueError, RuntimeError) as exc:
+        logger.error("❌ %s", exc)  # noqa: TRY400 - expected config error
+        raise SystemExit(1) from None
+
+    if port != requested_port:
+        logger.warning(
+            "⚠️  Port %s is in use; using %s instead.",
+            requested_port,
+            port,
+        )
+
     logger.info("🚀 TAIC Smart Tools - Development Server")
     logger.info("%s\n", "=" * 50)
     logger.info("Services:")
-    logger.info("  📱 Gradio App:  http://localhost:7860")
-    logger.info("  📚 Docs:        http://localhost:7860/documentation")
+    logger.info("  📱 Gradio App:  http://localhost:%s", port)
+    logger.info("  🛠️  Admin:       http://localhost:%s/admin", port)
+    logger.info("  📚 Docs:        http://localhost:%s/documentation", port)
     logger.info("Auto-reload enabled for:")
     logger.info("  • Python files (app.py, backend/)")
     logger.info("  • Documentation (docs/, mkdocs.yml)\n")
     logger.info("Press Ctrl+C to stop all services")
     logger.info("%s\n", "=" * 50)
+
+    # Build the admin before starting the app so FastAPI serves current assets.
+    try:
+        build_frontend()
+    except Exception:
+        logger.exception("❌ Failed to build admin frontend")
+        raise SystemExit(1) from None
 
     # Start docs watcher - this will exit if build fails
     observer, event_handler = start_docs_watcher()
@@ -216,7 +426,7 @@ def main():
                 "--host",
                 "localhost",
                 "--port",
-                "7860",
+                str(port),
                 "--reload",
                 "--timeout-graceful-shutdown",
                 "2",
@@ -245,20 +455,7 @@ def main():
 
             # Check if app process died
             if app_process.poll() is not None:
-                # Process ended, capture output for better error messages
-                _, stderr = app_process.communicate()
-
-                if "Address already in use" in stderr or "OSError" in stderr:
-                    logger.error(
-                        "\n❌ Cannot start application - Port 7860 is already in use!",
-                    )
-                    logger.error(
-                        "   Kill the existing process or use a different port.",
-                    )
-                    logger.error("\n   Error details:\n%s", stderr)
-                    break
-
-                logger.error("\n❌ Application process ended unexpectedly")
+                _report_app_process_exit(app_process, port)
                 break
 
     except KeyboardInterrupt:
@@ -279,4 +476,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Run the app and docs locally.")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=7860,
+        help=(
+            "Preferred port for the app and documentation. The next free port "
+            "is used automatically when this one is busy (default: 7860)."
+        ),
+    )
+    main(port=parser.parse_args().port)

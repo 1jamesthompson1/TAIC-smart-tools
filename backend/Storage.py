@@ -334,6 +334,30 @@ class KnowledgeSearchBlobStore(BaseBlobStore):
         return self.delete_blob(blob_name)
 
 
+def _user_message_count(history: ConversationHistory | list[dict]) -> int:
+    """Return the number of user messages in a conversation payload.
+
+    Args:
+        history: Conversation history or stored messages.
+
+    Returns:
+        int: Count of user-role entries.
+    """
+    if isinstance(history, ConversationHistory):
+        return history.user_message_count
+    count = 0
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        if role is None:
+            display = item.get("display")
+            role = display.get("role") if isinstance(display, dict) else None
+        if role == "user":
+            count += 1
+    return count
+
+
 class ConversationMetadataStore:
     """Handles conversation metadata storage in Table Storage.
 
@@ -405,6 +429,7 @@ class ConversationMetadataStore:
             "conversation_title": conversation_title or "Untitled Conversation",
             "blob_name": blob_name,
             "message_count": len(history),
+            "user_message_count": _user_message_count(history),
             "last_updated": now,
             "created_at": existing_entity.get("created_at", now)
             if existing_entity
@@ -440,6 +465,7 @@ class ConversationMetadataStore:
                 "last_updated": entity.get("last_updated"),
                 "created_at": entity.get("created_at"),
                 "message_count": entity.get("message_count", 0),
+                "user_message_count": entity.get("user_message_count"),
                 "blob_name": entity.get("blob_name"),
                 "app_version": entity.get("app_version"),
             }
@@ -461,12 +487,15 @@ class ConversationMetadataStore:
         self,
         username: str,
         conversation_id: str,
+        *,
+        include_deleted: bool = False,
     ) -> dict | None:
         """Load a single conversation with full message history.
 
         Args:
             username: Username of the conversation owner
             conversation_id: ID of the conversation to load
+            include_deleted: Whether soft-deleted conversations may be loaded
 
         Returns:
             Dictionary with conversation data including full message history, or None if not found
@@ -488,18 +517,144 @@ class ConversationMetadataStore:
         if history is None:
             return None
 
-        if entity.get("deleted", False):
+        if entity.get("deleted", False) and not include_deleted:
             return None
 
         return {
             "conversation_title": entity.get("conversation_title"),
             "messages": history,
             "id": conversation_id,
+            "username": username,
             "last_updated": entity.get("last_updated"),
             "created_at": entity.get("created_at"),
             "message_count": entity.get("message_count", len(history)),
+            "user_message_count": entity.get("user_message_count"),
             "app_version": entity.get("app_version"),
+            "db_version": entity.get("db_version"),
+            "deleted": bool(entity.get("deleted", False)),
+            "deleted_at": entity.get("deleted_at", ""),
         }
+
+    def list_all_conversations(
+        self,
+        *,
+        include_deleted: bool = False,
+    ) -> list[dict]:
+        """List conversation metadata across all users.
+
+        Table Storage is scanned once. This is intended for the internal admin
+        console, where the number of conversations is modest.
+
+        Args:
+            include_deleted: Whether soft-deleted conversations are included.
+
+        Returns:
+            list[dict]: Conversation metadata, newest first.
+        """
+        entities = list(self.table_client.query_entities("PartitionKey ne ''"))
+        records: list[dict] = []
+        for entity in entities:
+            if entity.get("deleted", False) and not include_deleted:
+                continue
+            username = str(entity.get("PartitionKey", ""))
+            conversation_id = str(entity.get("RowKey", ""))
+            records.append(
+                {
+                    "username": username,
+                    "id": conversation_id,
+                    "conversation_title": entity.get(
+                        "conversation_title",
+                        "Untitled Conversation",
+                    ),
+                    "message_count": int(entity.get("message_count") or 0),
+                    "user_message_count": int(
+                        entity.get("user_message_count") or 0,
+                    ),
+                    "created_at": entity.get("created_at", ""),
+                    "last_updated": entity.get("last_updated", ""),
+                    "deleted": bool(entity.get("deleted", False)),
+                    "deleted_at": entity.get("deleted_at", ""),
+                    "blob_name": entity.get("blob_name")
+                    or f"{username}/{conversation_id}.json",
+                    "app_version": entity.get("app_version", ""),
+                    "db_version": entity.get("db_version", ""),
+                },
+            )
+
+        def sort_key(record: dict) -> datetime:
+            try:
+                return datetime.strptime(
+                    record["last_updated"],
+                    "%Y-%m-%d %H:%M:%S",
+                ).replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                return datetime.min.replace(tzinfo=timezone.utc)
+
+        records.sort(key=sort_key, reverse=True)
+        return records
+
+    def restore_conversation(self, username: str, conversation_id: str) -> bool:
+        """Restore a soft-deleted conversation.
+
+        Args:
+            username: Username of the conversation owner.
+            conversation_id: ID of the conversation.
+
+        Returns:
+            bool: True when the conversation was restored.
+        """
+        try:
+            entity = self.table_client.get_entity(
+                partition_key=username,
+                row_key=conversation_id,
+            )
+        except ResourceNotFoundError:
+            logger.warning(
+                "Conversation %s not found for user %s",
+                conversation_id,
+                username,
+            )
+            return False
+
+        entity["deleted"] = False
+        entity["deleted_at"] = ""
+        try:
+            self.table_client.update_entity(entity)
+        except HttpResponseError:
+            logger.exception(
+                "Error restoring conversation %s for user %s",
+                conversation_id,
+                username,
+            )
+            return False
+        return True
+
+    def purge_conversation(self, username: str, conversation_id: str) -> bool:
+        """Permanently remove a conversation's blob and metadata row.
+
+        Args:
+            username: Username of the conversation owner.
+            conversation_id: ID of the conversation.
+
+        Returns:
+            bool: True when the metadata row was removed.
+        """
+        self.blob_store.delete_conversation_blob(username, conversation_id)
+        try:
+            self.table_client.delete_entity(
+                partition_key=username,
+                row_key=conversation_id,
+            )
+        except ResourceNotFoundError:
+            return False
+        except HttpResponseError:
+            logger.exception(
+                "Error purging conversation %s for user %s",
+                conversation_id,
+                username,
+            )
+            return False
+        return True
 
     def delete_conversation(self, username: str, conversation_id: str) -> bool:
         """Marks a conversation as deleted in the metadata. The blob data is kept.
@@ -695,6 +850,49 @@ class KnowledgeSearchMetadataStore:
             searches = searches[:limit]
 
         return searches
+
+    def list_all_search_logs(self) -> list[dict]:
+        """List search metadata across all users for the admin console.
+
+        Table Storage is scanned once. This is intended for the internal admin
+        console, where the number of searches is modest.
+
+        Returns:
+            list[dict]: Search metadata, newest first.
+        """
+        entities = list(self.table_client.query_entities("PartitionKey ne ''"))
+        records: list[dict] = []
+        for entity in entities:
+            username = str(entity.get("PartitionKey", ""))
+            records.append(
+                {
+                    "username": username,
+                    "search_id": str(entity.get("RowKey", "")),
+                    "query": entity.get("query", ""),
+                    "search_type": entity.get("search_type", ""),
+                    "total_results": int(entity.get("total_results") or 0),
+                    "relevant_results": int(entity.get("relevant_results") or 0),
+                    "has_error": bool(entity.get("has_error", False)),
+                    "error_message": entity.get("error_message", ""),
+                    "search_timestamp": entity.get("search_timestamp", ""),
+                    "created_at": entity.get("created_at", ""),
+                    "blob_name": entity.get("blob_name", ""),
+                    "app_version": entity.get("app_version", ""),
+                },
+            )
+
+        def sort_key(record: dict) -> datetime:
+            value = record.get("search_timestamp") or record.get("created_at")
+            try:
+                return datetime.strptime(
+                    value,
+                    "%Y-%m-%d %H:%M:%S",
+                ).replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                return datetime.min.replace(tzinfo=timezone.utc)
+
+        records.sort(key=sort_key, reverse=True)
+        return records
 
     def load_detailed_search(self, username: str, search_id: str) -> dict | None:
         """Load a single search with full detailed data from blob storage.
