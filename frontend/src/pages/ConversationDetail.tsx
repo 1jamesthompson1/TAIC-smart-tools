@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { ApiError, apiFetch, rawConversationUrl } from "../api";
-import { money, number, text } from "../format";
+import { money, moneyNZD, number, text } from "../format";
 import type {
   ActivityItem,
   ActivityStep,
@@ -33,10 +33,14 @@ export function ConversationDetailPage() {
     setBusy(true);
     setActionError("");
     try {
-      await apiFetch(
+      const result = await apiFetch<{ ok: boolean; message?: string }>(
         `/conversations/${encodeURIComponent(username)}/${encodeURIComponent(id)}/${action}`,
         { method: "POST", body: JSON.stringify(body) },
       );
+      if (!result.ok) {
+        setActionError(result.message || "The action failed.");
+        return;
+      }
       if (action === "purge") navigate("/conversations");
       else load();
     } catch (err) {
@@ -88,7 +92,7 @@ export function ConversationDetailPage() {
           <span>User <strong>{conversation.username}</strong></span>
           <span>Updated <strong>{conversation.last_updated_nzt || conversation.last_updated}</strong></span>
           <span><strong>{number(conversation.message_count)}</strong> messages</span>
-          {cost.available && <span>Trace API cost <strong>{money(cost.total_cost_usd)}</strong></span>}
+          {cost.available && <span>Trace API cost <strong>{moneyNZD(cost.total_cost_usd, data.nzd_per_usd)}</strong></span>}
           <span>v<strong>{text(conversation.app_version)}</strong></span>
           <span className="chev">›</span>
         </summary>
@@ -103,7 +107,7 @@ export function ConversationDetailPage() {
             label="Token usage"
             value={cost.available ? `${number(cost.total_tokens)} tokens (${number(cost.input_tokens)} in / ${number(cost.output_tokens)} out)` : "Not recorded"}
           />
-          <Meta label="Trace API cost" value={cost.available ? money(cost.total_cost_usd) : "Not available"} />
+          <Meta label="Trace API cost" value={cost.available ? moneyNZD(cost.total_cost_usd, data.nzd_per_usd) : "Not available"} />
         </div>
       </details>
 
@@ -185,13 +189,14 @@ export function ConversationDetailPage() {
               <Meta label="Input / output" value={`${number(cost.input_tokens)} / ${number(cost.output_tokens)}`} />
               <Meta label="Cached input" value={number(cost.cached_input_tokens)} />
               <Meta label="Reasoning output" value={number(cost.reasoning_output_tokens)} />
-              <Meta label="Cost" value={`${money(cost.total_cost_usd)} USD`} />
+              <Meta label="Cost (NZD)" value={moneyNZD(cost.total_cost_usd, data.nzd_per_usd)} />
               <Meta label="Pricing" value={`$${cost.input_cost_per_million}/M in · $${cost.output_cost_per_million}/M out`} />
             </div>
             <details className="cost-details">
               <summary>Pricing assumptions</summary>
               <p className="muted small">
-                {cost.price_source} Verified {cost.price_verified}. Cached input: $
+                {cost.price_source} Verified {cost.price_verified}. USD cost: {money(cost.total_cost_usd)}; converted at NZ$
+                {data.nzd_per_usd.toFixed(2)} per US$. Cached input: $
                 {cost.cached_input_cost_per_million}/M; cache write: $
                 {cost.cache_write_cost_per_million}/M.
                 {cost.long_context && ` This conversation exceeded ${number(cost.long_context_threshold)} input tokens, so long-context multipliers were applied.`}
@@ -233,7 +238,7 @@ export function ConversationDetailPage() {
                     <td className="mono">{trace.trace_id}</td>
                     <td className="mono">{trace.span_id}</td>
                     <td className="nowrap">{number(trace.total_tokens)}</td>
-                    <td className="nowrap">{money(trace.cost_usd)}</td>
+                    <td className="nowrap">{moneyNZD(trace.cost_usd, data.nzd_per_usd)}</td>
                   </tr>
                 ))}
               </tbody>

@@ -2,7 +2,7 @@
 
 The Searching module provides semantic search and analytics functionality.
 
-::: backend.Searching
+::: backend.searching
     options:
       show_root_heading: true
       show_source: true

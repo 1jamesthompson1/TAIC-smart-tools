@@ -111,7 +111,7 @@ uv run uvicorn app:app --host localhost --port 7860 --reload --timeout-graceful-
 - Open the URL printed by the dev server (normally `http://localhost:7860`)
 - Documentation: the printed URL with `/documentation`
 - Tools interface: the printed URL with `/tools`
-- Admin console: the printed URL with `/admin` (requires `ADMIN_USERS`)
+- Admin console: the printed URL with `/admin` (requires the `TAIC.Admin` Entra app role)
 
 ### Development Workflow
 

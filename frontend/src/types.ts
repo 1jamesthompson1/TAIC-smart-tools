@@ -2,6 +2,7 @@ export interface AdminSession {
   admin: string;
   csrf_token: string;
   app_version: string;
+  environment: string;
   trace_days: number;
 }
 
@@ -12,8 +13,8 @@ export interface DashboardStats {
   conversations_7d: number;
   conversations_30d: number;
   messages_total: number;
-  messages_7d: number;
-  messages_30d: number;
+  user_messages_7d: number;
+  user_messages_30d: number;
   avg_user_messages_7d: number;
   avg_user_messages_30d: number;
   tokens_total: number;
@@ -157,6 +158,7 @@ export interface ConversationDetail {
   trace_query: string;
   conversation_query: string;
   raw_message_count: number;
+  nzd_per_usd: number;
 }
 
 export interface Paginated<T> {
@@ -165,4 +167,5 @@ export interface Paginated<T> {
   page: number;
   pages: number;
   trace_error?: string;
+  nzd_per_usd?: number;
 }

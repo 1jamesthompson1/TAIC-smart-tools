@@ -21,7 +21,7 @@ from opentelemetry import trace as otel_trace
 from opentelemetry.context import Context
 from opentelemetry.trace import Status, StatusCode
 
-from .Version import get_display_version, get_environment_name
+from .version import get_display_version, get_environment_name
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
@@ -306,7 +306,8 @@ class AssistantTurn:
                 span.set_status(Status(StatusCode.ERROR, str(e)))
                 self.history.add_message(
                     "assistant",
-                    f"I hit an error while working on that request: {e}",
+                    "I hit an error while working on that request. "
+                    "Please try again; if it keeps happening, contact support.",
                 )
             self.history.finish_turn()
             self.history.set_completion_time(time.perf_counter() - started)

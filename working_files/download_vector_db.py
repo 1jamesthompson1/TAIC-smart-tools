@@ -7,7 +7,7 @@ import subprocess  # noqa: S404
 import sys
 from datetime import datetime, timedelta, timezone
 
-logging.basicConfig(format="%(source)s - %(message)s", level=logging.DEBUG)
+logging.basicConfig(format="%(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
@@ -31,7 +31,7 @@ def run_command(cmd, capture_output):
         result = subprocess.run(cmd, shell=shell_mode, check=True)  # noqa: S603
         return result.returncode  # noqa: TRY300
     except subprocess.CalledProcessError as e:
-        logger.debug("Error running command", extra={"source": e.stderr})
+        logger.debug("Error running command: %s", e.stderr)
         sys.exit(1)
 
 
@@ -67,12 +67,13 @@ def main():
     parser.add_argument("--log-level", type=str, help="Logging level", default="INFO")
 
     args = parser.parse_args()
+    logging.getLogger().setLevel(args.log_level.upper())
 
     # Set expiry to 1 day from now in UTC
     expiry = (datetime.now(timezone.utc) + timedelta(days=1)).strftime(
         "%Y-%m-%dT%H:%M:%SZ",
     )
-    logger.debug("Using SAS expiry time: %(expiry)s", extra={"expiry": expiry})
+    logger.debug("Using SAS expiry time: %s", expiry)
     # Generate SAS token command
     sas_cmd = [
         "az",
@@ -95,8 +96,8 @@ def main():
     ]
 
     logger.debug(
-        "Generating SAS token...\nWith command:\n%(command)s",
-        extra={"command": " ".join(sas_cmd)},
+        "Generating SAS token...\nWith command:\n%s",
+        " ".join(sas_cmd),
     )
 
     sas_token = run_command(sas_cmd, capture_output=True)

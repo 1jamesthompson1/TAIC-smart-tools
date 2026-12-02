@@ -14,17 +14,29 @@ from azure.identity import DefaultAzureCredential
 from app import (
     assistant_instance,
     conversation_store,
+    knowledge_search_store,
+    searching_instance,
+    static_path,
     validate_runtime_config,
 )
-from backend import Storage
+from backend import storage
 from backend.conversation import ConversationHistory
 from backend.gradio_ui import (
+    AppServices,
     create_or_update_conversation,
     delete_conversation,
     get_user_conversations_metadata,
     handle_example_select,
     load_conversation,
     perform_search,
+)
+
+SERVICES = AppServices(
+    searching=searching_instance,
+    assistant=assistant_instance,
+    conversation_store=conversation_store,
+    knowledge_search_store=knowledge_search_store,
+    static_path=static_path,
 )
 
 
@@ -110,13 +122,99 @@ class TestSecurityConfig:
         monkeypatch.setenv("DEV", "true")
         monkeypatch.setenv("NO_LOGIN", "true")
         monkeypatch.setenv("NO_LOGS", "true")
+        monkeypatch.setenv("DEV_EMAIL", "smart-tools-dev@taic.org.nz")
+        monkeypatch.setenv("APP_ENV", "local")
+        monkeypatch.delenv("WEBSITE_HOSTNAME", raising=False)
+
+        validate_runtime_config()
+
+    @staticmethod
+    def test_no_login_requires_dev_email(monkeypatch):
+        """NO_LOGIN fails fast instead of falling back to a placeholder identity."""
+        monkeypatch.setenv("DEV", "true")
+        monkeypatch.setenv("NO_LOGIN", "true")
+        monkeypatch.setenv("APP_ENV", "local")
+        monkeypatch.delenv("DEV_EMAIL", raising=False)
+        monkeypatch.delenv("WEBSITE_HOSTNAME", raising=False)
+
+        with pytest.raises(RuntimeError, match="DEV_EMAIL"):
+            validate_runtime_config()
+
+    @staticmethod
+    def test_no_login_rejects_invalid_dev_email(monkeypatch):
+        """DEV_EMAIL must be an email address, not a display name."""
+        monkeypatch.setenv("DEV", "true")
+        monkeypatch.setenv("NO_LOGIN", "true")
+        monkeypatch.setenv("DEV_EMAIL", "devuser")
+        monkeypatch.setenv("APP_ENV", "local")
+        monkeypatch.delenv("WEBSITE_HOSTNAME", raising=False)
+
+        with pytest.raises(RuntimeError, match="DEV_EMAIL"):
+            validate_runtime_config()
+
+    @staticmethod
+    @pytest.mark.parametrize("slot", ["production", "staging"])
+    def test_dev_refused_on_production_slots(monkeypatch, slot):
+        """DEV=true must not be able to disable auth on production/staging."""
+        monkeypatch.setenv("DEV", "true")
+        monkeypatch.setenv("APP_ENV", slot)
+        monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+        monkeypatch.delenv("WEBSITE_HOSTNAME", raising=False)
+
+        with pytest.raises(RuntimeError, match=slot):
+            validate_runtime_config()
+
+    @staticmethod
+    def test_unknown_environment_treated_as_production(monkeypatch):
+        """A missing environment setting must fail closed, not behave like local."""
+        monkeypatch.setenv("DEV", "true")
+        monkeypatch.delenv("APP_ENV", raising=False)
+
+        with pytest.raises(RuntimeError, match="production"):
+            validate_runtime_config()
+
+    @staticmethod
+    @pytest.mark.parametrize("slot", ["production", "staging", "unknown"])
+    def test_missing_session_secret_refused_in_production(monkeypatch, slot):
+        """Production-like deployments must not start without a session key."""
+        monkeypatch.setenv("DEV", "false")
+        monkeypatch.setenv("APP_ENV", slot)
+        monkeypatch.delenv("SESSION_SECRET_KEY", raising=False)
+
+        with pytest.raises(RuntimeError, match="SESSION_SECRET_KEY"):
+            validate_runtime_config()
+
+    @staticmethod
+    def test_production_accepts_dev_false_with_session_secret(monkeypatch):
+        """A correctly configured production deployment starts."""
+        monkeypatch.setenv("DEV", "false")
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
 
         validate_runtime_config()
 
     @staticmethod
     def test_storage_uses_entra_credential():
         """Storage authentication is Microsoft Entra / managed identity only."""
-        assert isinstance(Storage.get_storage_credential(), DefaultAzureCredential)
+        assert isinstance(storage.get_storage_credential(), DefaultAzureCredential)
+
+    @staticmethod
+    def test_admin_shell_requires_login(client):
+        """The admin SPA shell is not served to unauthenticated users."""
+        response = client.get("/admin", follow_redirects=False)
+
+        assert response.status_code in {302, 307}
+        assert response.headers["location"] == "/login-page"
+
+    @staticmethod
+    def test_admin_api_does_not_reflect_foreign_origins(client):
+        """Cross-origin browser requests receive no allow-origin header."""
+        response = client.get(
+            "/api/admin/session",
+            headers={"Origin": "https://evil.example"},
+        )
+
+        assert "access-control-allow-origin" not in response.headers
 
 
 class TestToolsFunctions:
@@ -168,6 +266,7 @@ class TestToolsFunctions:
             modes=[0, 1, 2],
             agencies=["TAIC"],
             relevance=relevance,
+            services=SERVICES,
         )
 
         assert isinstance(results, pd.DataFrame)
@@ -201,7 +300,10 @@ class TestConversationFunctions:
     def test_conversation_functions():
         """Test conversation-related functions."""
         # Test getting user conversations (should work even with no conversations)
-        conversations = get_user_conversations_metadata(Mock(username="testuser"))
+        conversations = get_user_conversations_metadata(
+            Mock(username="testuser"),
+            services=SERVICES,
+        )
         assert isinstance(conversations, list)
         assert len(conversations) >= 0
 
@@ -219,6 +321,7 @@ class TestConversationFunctions:
                 conversation_id=conversation_id,
                 history=history,
                 conversation_title="Test Conversation",
+                services=SERVICES,
             )
         output = buf.getvalue()
         assert string_to_avoid not in output
@@ -236,6 +339,7 @@ class TestConversationFunctions:
         history, gradio_messages, conv_id, title, _btn = load_conversation(
             Mock(username="testuser"),
             conversation_id,
+            services=SERVICES,
         )
 
         assert len(history) == 0
@@ -260,14 +364,16 @@ class TestConversationFunctions:
             conversation_id=conversation_id,
             history=history,
             conversation_title="Test Conversation",
+            services=SERVICES,
         )
 
         loaded_history, _gradio_messages, _conv_id, _title, _btn = load_conversation(
             Mock(username="testuser"),
             conversation_id,
+            services=SERVICES,
         )
 
-        assert isinstance(loaded_history, list)
+        assert isinstance(loaded_history, ConversationHistory)
         assert len(loaded_history) > 0
 
         conversation_store.delete_conversation("testuser", conversation_id)
@@ -291,6 +397,7 @@ class TestConversationFunctions:
             conversation_id=conversation_id,
             history=history,
             conversation_title="Test Conversation for Delete",
+            services=SERVICES,
         )
 
         # Now delete it
@@ -308,6 +415,7 @@ class TestConversationFunctions:
             current_conv_id,
             current_conv_title,
             to_delete,
+            services=SERVICES,
         )
 
         # Check that it returned success (no clear since current_conv_id != to_delete)
@@ -320,6 +428,7 @@ class TestConversationFunctions:
         loaded_history, _, _, _, _ = load_conversation(
             Mock(username="testuser"),
             conversation_id,
+            services=SERVICES,
         )
         assert len(loaded_history) == 0  # Should be empty if deleted
 
@@ -341,6 +450,7 @@ class TestConversationFunctions:
             current_conv_id,
             current_conv_title,
             to_delete,
+            services=SERVICES,
         )
 
         # Should return the same state, no changes

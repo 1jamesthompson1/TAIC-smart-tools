@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api";
-import { decimal, money, number, text } from "../format";
+import { decimal, money, moneyNZD, number, text } from "../format";
 import type { ConversationRow, DashboardStats } from "../types";
 
 interface VersionUsage {
@@ -15,24 +15,22 @@ interface Overview {
   versions: VersionUsage[];
   selected_version: string;
   trace_error: string;
+  nzd_per_usd: number;
 }
 
 export function DashboardPage() {
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState("");
-  const [includeAdmins, setIncludeAdmins] = useState(false);
   const [selectedVersion, setSelectedVersion] = useState("");
 
   useEffect(() => {
     setError("");
-    const params = new URLSearchParams({
-      include_admins: includeAdmins ? "true" : "false",
-    });
+    const params = new URLSearchParams();
     if (selectedVersion) params.set("app_version", selectedVersion);
     apiFetch<Overview>(`/overview?${params.toString()}`)
       .then(setData)
       .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
-  }, [includeAdmins, selectedVersion]);
+  }, [selectedVersion]);
 
   if (error) return <div className="notice error-text">{error}</div>;
   if (!data) return <div className="empty">Loading overview…</div>;
@@ -60,14 +58,6 @@ export function DashboardPage() {
               ))}
             </select>
           </label>
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={includeAdmins}
-              onChange={(event) => setIncludeAdmins(event.target.checked)}
-            />
-            Include admin accounts
-          </label>
         </div>
       </div>
       {data.trace_error && (
@@ -81,12 +71,12 @@ export function DashboardPage() {
         />
         <Stat
           label="Usage API cost · 30 days"
-          value={money(stats.cost_30d)}
-          hint={`7 days: ${money(stats.cost_7d)} · ${number(stats.tokens_30d)} tokens`}
+          value={moneyNZD(stats.cost_30d, data.nzd_per_usd)}
+          hint={`7 days: ${moneyNZD(stats.cost_7d, data.nzd_per_usd)} · ${number(stats.tokens_30d)} tokens`}
         />
         <Stat
           label="Avg conversation cost · 30 days"
-          value={money(stats.avg_cost_30d)}
+          value={moneyNZD(stats.avg_cost_30d, data.nzd_per_usd)}
           hint={`Across ${number(stats.conversations_with_usage)} conversations with traces`}
         />
         <Stat
@@ -134,7 +124,7 @@ export function DashboardPage() {
                     </td>
                     <td>{row.username}</td>
                     <td>{number(row.message_count)}</td>
-                    <td>{money(row.trace_cost)}</td>
+                    <td>{moneyNZD(row.trace_cost, data.nzd_per_usd)}</td>
                     <td className="muted small nowrap">{row.last_updated}</td>
                   </tr>
                 ))}

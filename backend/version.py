@@ -7,6 +7,57 @@ import os
 import re
 from pathlib import Path
 
+NON_PRODUCTION_ENVIRONMENTS = frozenset(
+    {
+        "local",
+        "dev",
+        "development",
+        "beta",
+        "test",
+        "testing",
+        "ci",
+    },
+)
+
+_DEFAULT_ENVIRONMENT = "production"
+
+
+def get_declared_environment() -> str | None:
+    """Return the explicitly configured environment, if any.
+
+    ``APP_ENV`` is the only supported setting. Anything else is ignored.
+
+    Returns:
+        str | None: Lower-case ``APP_ENV`` value, or None when unset.
+    """
+    value = os.getenv("APP_ENV")
+    if value and value.strip():
+        return value.strip().lower()
+    return None
+
+
+def get_environment() -> str:
+    """Return the security-relevant environment name.
+
+    Unknown values and missing configuration default to production.
+
+    Returns:
+        str: Environment name.
+    """
+    return get_declared_environment() or _DEFAULT_ENVIRONMENT
+
+
+def is_production() -> bool:
+    """Return whether this deployment must enforce production safeguards.
+
+    Staging, production, and any unrecognised environment are treated as
+    production. Only local/dev/beta/test-style environments are non-production.
+
+    Returns:
+        bool: True for production-like deployments.
+    """
+    return get_environment() not in NON_PRODUCTION_ENVIRONMENTS
+
 
 def get_current_version() -> str:
     """Get current version from pyproject.toml.
@@ -97,17 +148,16 @@ CURRENT_VERSION = get_current_version()
 
 
 def get_deployment_slot() -> str:
-    """Get the current Azure App Service deployment slot name.
+    """Get the current deployment slot/environment name.
 
-    App Service automatically sets WEBSITE_SLOT_NAME for every slot
-    ("production" for the main site, otherwise the slot name). Local runs use
-    ``local`` when the platform variable is absent.
+    ``APP_ENV`` is the only supported setting. When it is missing or has an
+    unrecognised value the deployment is treated as ``production`` so a
+    missing setting never makes a deployment look like local development.
 
     Returns:
-        The slot name in lowercase, or "local" if unknown.
+        The environment name in lowercase, or "production" if unknown.
     """
-    slot = os.getenv("WEBSITE_SLOT_NAME") or "local"
-    return slot.strip().lower()
+    return get_declared_environment() or "production"
 
 
 def get_environment_name() -> str:
@@ -115,9 +165,9 @@ def get_environment_name() -> str:
 
     Returns:
         str: Slot name (``dev``, ``beta``, ``staging``, ``production``), or
-        ``local`` when neither App Service environment variable is set.
+        ``production`` when no deployment environment can be determined.
     """
-    return (os.getenv("WEBSITE_SLOT_NAME") or "local").strip().lower()
+    return get_deployment_slot()
 
 
 def is_valid_semver(version: str) -> bool:

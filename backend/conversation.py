@@ -6,14 +6,18 @@ or Agent Framework imports:
 - ``to_gradio`` adapts it to Gradio's Chatbot values.
 - ``to_model_items`` adapts it to the flattened Responses-style item list.
 - ``to_storage`` / ``from_storage`` use the canonical entry shape in Blob
-  JSON and still read legacy ``display``/``ai`` and pre-0.3 blobs.
+  JSON and still read legacy ``display``/``ai`` blobs.
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+EntryKind = Literal["message", "reasoning", "tool", "activity"]
+ENTRY_KINDS: frozenset[str] = frozenset({"message", "reasoning", "tool", "activity"})
+TOOL_RESULT_MARKER = "\n|\nv\n"
 
 
 @dataclass
@@ -25,6 +29,7 @@ class ChatEntry:
     metadata: dict[str, Any] | None = None
     model_items: list[dict[str, Any]] = field(default_factory=list)
     display_suffix: str | None = None
+    kind: EntryKind = "message"
 
     def to_gradio(self) -> dict[str, Any]:
         """Convert the entry to a Gradio ChatMessage-compatible dict.
@@ -62,11 +67,16 @@ class ChatEntry:
             "metadata": self.metadata,
             "model_items": list(self.model_items),
             "display_suffix": self.display_suffix,
+            "kind": self.kind,
         }
 
     @classmethod
     def from_storage(cls, data: dict[str, Any]) -> ChatEntry:  # noqa: C901
-        """Build an entry from either current or pre-0.3 persisted data.
+        """Build an entry from current or legacy ``display``/``ai`` data.
+
+        Pre-0.3 flat entries (role/content only) are no longer supported. A
+        canonical entry must include ``model_items`` so a missing key cannot be
+        mistaken for the old format.
 
         Args:
             data: One persisted message.
@@ -82,23 +92,36 @@ class ChatEntry:
             msg = f"Conversation message must be a dict, got {type(data).__name__}"
             raise TypeError(msg)
 
-        # Canonical format and pre-0.3 flat format both use role/content.
         if "display" not in data:
+            if "model_items" not in data:
+                msg = (
+                    "Unsupported pre-0.3 conversation entry: expected "
+                    "'model_items' or legacy 'display'/'ai' fields"
+                )
+                raise ValueError(msg)
             role = data.get("role")
             content = data.get("content")
             if role is None or content is None:
-                msg = "Flat conversation message must have role and content"
+                msg = "Conversation message must have role and content"
                 raise ValueError(msg)
-            model_items = data.get("model_items", [])
+            model_items = data.get("model_items")
             if not isinstance(model_items, list):
                 msg = "Conversation message 'model_items' must be a list"
                 raise TypeError(msg)
+            metadata = _normalise_metadata(data.get("metadata"))
+            cleaned_items = [item for item in model_items if isinstance(item, dict)]
             return cls(
                 role=str(role),
                 content=str(content),
-                metadata=_normalise_metadata(data.get("metadata")),
-                model_items=[item for item in model_items if isinstance(item, dict)],
+                metadata=metadata,
+                model_items=cleaned_items,
                 display_suffix=_optional_string(data.get("display_suffix")),
+                kind=_entry_kind(
+                    data.get("kind"),
+                    metadata=metadata,
+                    content=str(content),
+                    model_items=cleaned_items,
+                ),
             )
 
         display = data.get("display")
@@ -122,12 +145,19 @@ class ChatEntry:
             msg = "Conversation message 'ai' must be a dict or list"
             raise TypeError(msg)
 
+        metadata = _normalise_metadata(display.get("metadata"))
         return cls(
             role=str(role),
             content=str(content),
-            metadata=_normalise_metadata(display.get("metadata")),
+            metadata=metadata,
             model_items=model_items,
             display_suffix=_optional_string(display.get("display_suffix")),
+            kind=_entry_kind(
+                display.get("kind") or data.get("kind"),
+                metadata=metadata,
+                content=str(content),
+                model_items=model_items,
+            ),
         )
 
 
@@ -157,6 +187,42 @@ def _optional_string(value: Any) -> str | None:
         str | None: String value, or None for empty/non-string input.
     """
     return str(value) if value is not None else None
+
+
+def _entry_kind(
+    value: Any,
+    *,
+    metadata: dict[str, Any] | None,
+    content: str,
+    model_items: list[dict[str, Any]],
+) -> EntryKind:
+    """Return the canonical entry kind, inferring it for legacy data.
+
+    Args:
+        value: Stored kind, if present.
+        metadata: Normalised display metadata.
+        content: Display content.
+        model_items: Flattened model items.
+
+    Returns:
+        EntryKind: Canonical entry kind.
+    """
+    if isinstance(value, str) and value in ENTRY_KINDS:
+        return value  # type: ignore[return-value]
+
+    metadata = metadata or {}
+    title = str(metadata.get("title", ""))
+    if metadata.get("display_only") and not content:
+        return "activity"
+    if title.startswith("🧠") or content.startswith("🧠"):
+        return "reasoning"
+    if (
+        title.startswith(("🔧", "📖"))
+        or content.startswith(("🔧", "📖"))
+        or any(item.get("type") == "function_call" for item in model_items)
+    ):
+        return "tool"
+    return "message"
 
 
 def _is_reasoning_replacement(existing: str, incoming: str) -> bool:
@@ -254,7 +320,12 @@ class ConversationHistory:
             metadata: Optional display metadata.
         """
         self.entries.append(
-            ChatEntry(role=role, content=content, metadata=metadata),
+            ChatEntry(
+                role=role,
+                content=content,
+                metadata=metadata,
+                kind="message",
+            ),
         )
 
     def set_completion_time(self, seconds: float) -> None:
@@ -265,7 +336,11 @@ class ConversationHistory:
         """
         elapsed = max(0.0, seconds)
         for entry in reversed(self.entries):
-            if entry.role == "assistant" and entry.metadata is None:
+            if (
+                entry.role == "assistant"
+                and entry.kind == "message"
+                and entry.metadata is None
+            ):
                 entry.display_suffix = f"⏱️ Completed in {elapsed:.1f}s"
                 return
 
@@ -307,7 +382,9 @@ class ConversationHistory:
                     "status": "pending",
                     "id": f"{activity_id}-reasoning-{uuid.uuid4().hex[:8]}",
                     "parent_id": activity_id,
+                    "display_only": True,
                 },
+                kind="reasoning",
             )
             self._reasoning_items = {}
             self._reasoning_order = []
@@ -346,6 +423,7 @@ class ConversationHistory:
         if (
             not self.entries
             or self.entries[-1].role != "assistant"
+            or self.entries[-1].kind != "message"
             or self.entries[-1].metadata is not None
         ):
             self.add_message("assistant", "")
@@ -397,6 +475,7 @@ class ConversationHistory:
                         "call_id": call_id,
                     },
                 ],
+                kind="tool",
             ),
         )
 
@@ -418,7 +497,9 @@ class ConversationHistory:
         first = entry.model_items[0]
         name = first.get("name", "tool")
         arguments = first.get("arguments", "")
-        entry.content = f"🔧 {name}({arguments}) \n|\nv\n {result or '(no output)'}"
+        entry.content = (
+            f"🔧 {name}({arguments}){TOOL_RESULT_MARKER} {result or '(no output)'}"
+        )
         if entry.metadata is not None:
             entry.metadata["status"] = "done"
             entry.metadata["title"] = f"🔧 {name} ✓"
@@ -471,6 +552,7 @@ class ConversationHistory:
                     "log": "Reasoning and tool calls",
                     "display_only": True,
                 },
+                kind="activity",
             )
             self.entries.append(self._activity_parent)
         return self._activity_id
@@ -558,7 +640,11 @@ class ConversationHistory:
         """
         items: list[dict[str, Any]] = []
         for entry in self.entries:
-            if entry.metadata is not None and entry.metadata.get("display_only"):
+            metadata = entry.metadata or {}
+            if entry.kind in {"activity", "reasoning"}:
+                continue
+            if str(metadata.get("title", "")).startswith("🧠"):
+                # Legacy reasoning cards did not store a kind.
                 continue
             if entry.model_items:
                 items.extend(entry.model_items)

@@ -11,7 +11,7 @@ High-level overview of TAIC Smart Tools architecture.
 
 ### Backend Modules
 
-#### Assistant (`backend/Assistant.py`)
+#### Assistant (`backend/assistant.py`)
 Manages AI conversations using Azure OpenAI and Microsoft Agent Framework. Key classes:
 
 - `ConversationHistory`: Typed conversation history, model/persistence adapters,
@@ -32,7 +32,7 @@ reasoning card; a tool call or the final answer closes that card. The parent
 card stays open while the turn is running and collapses when the final answer
 starts.
 
-#### Azure AI (`backend/AzureAI.py`)
+#### Azure AI (`backend/azure_ai.py`)
 Owns the app-wide Azure integrations: Microsoft Entra authentication for Azure
 OpenAI, the OpenAI SDK client, and OpenTelemetry → Azure Monitor Application
 Insights tracing.
@@ -48,20 +48,28 @@ Tracing details:
   `gen_ai.conversation.id`.
 - Child spans share the root `operation_Id`, so turns from one conversation can
   be joined without any process-global state.
+- Delegated analysis creates an `invoke_agent TAIC delegated analyst` child
+  span under the `delegate_analysis` tool span. Each nested tool call gets an
+  `execute_tool <name>` span, and the analyst model call gets a `chat <model>`
+  span with its token usage. Because admin costs are calculated from `chat`
+  spans, delegated analysis is included in per-turn and per-conversation cost.
 - The agent ID is attached to the `invoke_agent` span, so traces can be
   registered as an external agent in Microsoft Foundry.
 - Prompt, model output, and tool content capture is always enabled, so the
   full conversation is available in traces for debugging and audit.
 
-#### AssistantTools (`backend/AssistantTools.py`)
+#### Assistant tools (`backend/assistant_tools.py`)
 Plain Python functions the assistant can call. Their names, descriptions, and
 schemas are inferred from `Annotated` parameters and docstrings by Agent
 Framework; there are no hand-written JSON schema definitions, tool classes, or
 factory wrappers. The full tool instructions and examples live in the function
-docstrings, so they are sent to the model as the tool descriptions.
+docstrings, so they are sent to the model as the tool descriptions. The
+`search` and `analyze_results` tools share one `SearchQuery` model, and the tool
+registry is defined once in `assistant_tools.TOOLS`.
 
-Per-turn dependencies (searcher, username, and delegated-analysis client/model)
-live in a `ToolRuntime` held in a `ContextVar`. `Assistant.run_turn()` sets the
+Per-turn dependencies (searcher, username, conversation ID, and
+delegated-analysis client/model) live in a `ToolRuntime` held in a
+`ContextVar`. `Assistant.run_turn()` sets the
 runtime for that request; ContextVars are task-local, so concurrent users do not
 share state. Delegated tool calls copy the same runtime into their worker
 threads.
@@ -95,8 +103,9 @@ passes them to `mount_ui()`.
 A React/TypeScript SPA served by FastAPI at `/admin`, backed by the JSON API
 under `/api/admin`. Server-side data helpers live in
 `backend/admin/service.py`; there is no Jinja admin in the application. The
-console is available only to signed-in users listed in `ADMIN_USERS` (matched
-against OIDC `preferred_username`, `email`, UPN, or name).
+console is available only to signed-in users who have the fixed Entra app role
+value `TAIC.Admin`. Role values come from the signed OIDC `roles` claim; there
+is no email allowlist.
 
 - **Overview**: conversation, message, user, search, error, token, and API-cost
   totals, plus recent conversations and errors.
@@ -105,9 +114,6 @@ against OIDC `preferred_username`, `email`, UPN, or name).
   usage and list-price cost, download raw JSON, soft-delete/restore, or
   permanently purge.
 - **Searches**: review knowledge searches and surface failures.
-- **Errors**: review persisted assistant/search errors with tracebacks and
-  mark them resolved.
-
 All mutating API routes require the session CSRF token from
 `/api/admin/session`. Admin views and mutations are written to the application
 log with the admin identity and target record. FastAPI serves the compiled SPA
@@ -116,19 +122,30 @@ proxies `/api`, `/login`, and `/logout` back to FastAPI.
 
 `backend/admin/telemetry.py` queries Application Insights by
 `gen_ai.conversation.id`. Conversation detail shows each `taic.turn` trace,
-its span ID, and the token usage from the matching `invoke_agent` span.
-The same module turns those provider token counts into list-price cost
-using the public GPT-6 Luna rates. Nothing is written back to the
-conversation blob or Table Storage; telemetry is the source of truth.
+its span ID, and token usage summed from the `chat` spans inside that turn,
+including delegated-analysis chats. Costs are calculated per model call, so
+long-context pricing is applied to each request rather than to an aggregated
+turn. The same module turns those
+provider token counts into list-price cost using the public GPT-6 Luna rates.
+The admin UI displays NZD using the indicative `NZD_PER_USD` conversion
+(default `1.84`) and also shows the underlying USD list price. Nothing is
+written back to the conversation blob or Table Storage; telemetry is the
+source of truth.
 
 The querying identity needs **Monitoring Reader** on the Application Insights
 resource (locally, the `az login` user; in production, the app's managed
 identity). The connection string must contain `ApplicationId`. Query results
 are cached briefly in process memory. App Insights retention limits how far
 back the admin console can look; export to a longer-retention destination if
-cost history must be kept beyond that window.
+cost history must be kept beyond that window. A 403 from the query API means
+the token was issued successfully but the identity lacks that role; the admin
+console reports the token's object/app ID and the configured
+`AZURE_CLIENT_ID` to make the missing assignment obvious.
 
-#### Searching (`backend/Searching.py`)
+Token counts are represented by `backend/usage.py:TokenUsage`; the admin
+telemetry, dashboard, and assistant spans all use that single type.
+
+#### Searching (`backend/searching.py`)
 Vector-based semantic search with LanceDB. Key classes:
 
 - `Searcher`: Main search interface
@@ -136,7 +153,7 @@ Vector-based semantic search with LanceDB. Key classes:
 - `SearchParams`: Search configuration
 - `GraphMaker`: Analytics visualizations
 
-#### Storage (`backend/Storage.py`)
+#### Storage (`backend/storage.py`)
 Data persistence using Azure Storage:
 
 - **Blob Storage**: Conversation/search content
@@ -145,19 +162,23 @@ Data persistence using Azure Storage:
   are not persisted here; they come from Application Insights.
 
 Conversation blobs use the same canonical fields as `ChatEntry` in memory
-(`role`, `content`, `metadata`, `model_items`, `display_suffix`). `to_gradio()`
-is the single conversion path to Gradio display messages. Legacy flat and
-`display`/`ai` blobs remain readable but are rewritten in the canonical shape
+(`role`, `content`, `metadata`, `model_items`, `display_suffix`, `kind`). `to_gradio()`
+is the single conversion path to Gradio display messages. Legacy `display`/`ai` blobs remain readable but are rewritten in the canonical shape
 on the next save. Each turn adds a display-only duration suffix such as
 `⏱️ Completed in 12.3s` to the final assistant message; the suffix is not sent
 back to the model.
 
-#### Version (`backend/Version.py`)
-Version management and compatibility checking. Local development uses
-`WEBSITE_SLOT_NAME=local` and is displayed as `local`, or
-`local-<branch>-<commit>` when `working_files/dev.py` supplies git metadata.
-The admin usage overview can filter by this stored app version and shows a
-per-version conversation/user breakdown.
+#### Version (`backend/version.py`)
+Version management and compatibility checking. The environment is declared
+only with `APP_ENV`; values `local`, `dev`, `beta`, and `test` are
+non-production, while `staging`, `production`, missing, and unrecognised
+values all behave as production. Production refuses `DEV=true` and requires
+`SESSION_SECRET_KEY`. Local development uses `APP_ENV=local` and is displayed
+as `local`, or `local-<branch>-<commit>` when `working_files/dev.py` supplies
+git metadata. Deployed dev/beta slots display the branch/commit label;
+staging and production display the plain semver. The admin usage overview can
+filter by this stored app version and shows a per-version conversation/user
+breakdown.
 
 ## Technology Stack
 

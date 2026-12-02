@@ -11,7 +11,7 @@ class FakeConversationStore:
     def __init__(self) -> None:
         """Set up fixture conversation data and action recorders."""
         self.messages = [
-            {"role": "user", "content": "Hello admin"},
+            {"role": "user", "content": "Hello admin", "model_items": []},
             {
                 "role": "assistant",
                 "content": "",
@@ -21,6 +21,8 @@ class FakeConversationStore:
                     "id": "activity-1",
                     "status": "done",
                 },
+                "model_items": [],
+                "kind": "activity",
             },
             {
                 "role": "assistant",
@@ -32,6 +34,7 @@ class FakeConversationStore:
                     "parent_id": "activity-1",
                     "status": "done",
                 },
+                "kind": "tool",
                 "model_items": [
                     {
                         "type": "function_call",
@@ -54,8 +57,10 @@ class FakeConversationStore:
                     "parent_id": "activity-1",
                     "status": "done",
                 },
+                "model_items": [],
+                "kind": "reasoning",
             },
-            {"role": "assistant", "content": "Hi there"},
+            {"role": "assistant", "content": "Hi there", "model_items": []},
         ]
         self.records = [
             {
@@ -213,20 +218,32 @@ class FakeTraceService:
     span_id = "b" * 16
 
     @staticmethod
-    def usage_by_conversation(conversation_ids=None, *, days=90):  # noqa: ARG004
+    def usage_by_conversation(conversation_ids=None, *, days=90, recent_days=None):  # noqa: ARG004
         """Return trace-derived usage for the fixture conversation."""
-        if conversation_ids and "11111111-1111-1111-1111-111111111111" not in conversation_ids:
+        if (
+            conversation_ids
+            and "11111111-1111-1111-1111-111111111111" not in conversation_ids
+        ):
             return {}
-        return {
-            "11111111-1111-1111-1111-111111111111": {
-                "input_tokens": 100_000,
-                "output_tokens": 50_000,
-                "cached_input_tokens": 0,
-                "cache_write_tokens": 0,
-                "reasoning_output_tokens": 0,
-                "turns": 1,
-            },
+        row = {
+            "input_tokens": 100_000,
+            "output_tokens": 50_000,
+            "cached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "reasoning_output_tokens": 0,
+            "turns": 1,
         }
+        if recent_days:
+            row.update(
+                {
+                    "input_tokens_recent": 100_000,
+                    "output_tokens_recent": 50_000,
+                    "cached_input_tokens_recent": 0,
+                    "cache_write_tokens_recent": 0,
+                    "reasoning_output_tokens_recent": 0,
+                },
+            )
+        return {"11111111-1111-1111-1111-111111111111": row}
 
     def conversation_turns(self, conversation_id, *, days=90):  # noqa: ARG002
         """Return one trace row for the fixture conversation."""

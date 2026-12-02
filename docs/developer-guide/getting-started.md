@@ -64,6 +64,14 @@ cp .env.example .env
 # Edit .env with your credentials
 ```
 
+Local development must declare `APP_ENV=local` (the example does). Security
+checks treat `staging`, `production`, unknown, and unset environments as
+production: those deployments refuse `DEV=true` and refuse to start without
+`SESSION_SECRET_KEY`. On deployed App Service slots, set `APP_ENV` as a
+slot-specific app setting (`dev`, `beta`, `staging`, or `production`). There
+is no fallback: if `APP_ENV` is missing, the app treats the deployment as
+production.
+
 You then need to login to Azure CLI with `az login` and ensure you have appropriate access to the resources needed.
 
 ### 6. Admin Frontend
@@ -103,17 +111,28 @@ Use the URL printed by the dev server (normally `http://localhost:7860`).
 
 - Main interface: printed URL
 - Tools interface: printed URL + `/tools`
-- Admin console: printed URL + `/admin` (requires a built `frontend/dist` and `ADMIN_USERS`)
-- Local app version: `local-<branch>-<commit>` (set by `WEBSITE_SLOT_NAME=local`)
+- Admin console: printed URL + `/admin` (requires a built `frontend/dist` and the `TAIC.Admin` app role)
+- Local app version: `local-<branch>-<commit>` (set by `APP_ENV=local`)
 
-The admin console is allowlisted by `ADMIN_USERS` in `.env`, for example
-`ADMIN_USERS=admin@example.com`. For local `DEV=true` + `NO_LOGIN=true` runs,
-`DEV_USERNAME` must match an entry in `ADMIN_USERS`, for example:
+#### Admin access via Entra app role
 
-```bash
-DEV_USERNAME=james.thompson@taic.org.nz
-ADMIN_USERS=james.thompson@taic.org.nz
-```
+Grant admin access by assigning the `TAIC.Admin` app role to users or a
+security group:
+
+1. **App registration** → your app → **App roles**. Confirm an enabled role
+   with value `TAIC.Admin` exists (the current app uses display name `ADMIN`).
+   If you want to assign a group, include `Groups` in its allowed member types.
+2. **Enterprise applications** → your app → **Users and groups** → **Add
+   user/group** → choose the `TAIC.Admin` role. Assign a security group rather
+   than individual users where possible.
+3. Users must sign out and back in so the new `roles` claim is included in their
+   token. The role value is fixed at `TAIC.Admin`; there is no environment
+   override and no email allowlist.
+
+Local `DEV=true` + `NO_LOGIN=true` runs require `DEV_EMAIL` (for example
+`smart-tools-dev@taic.org.nz`); startup fails if it is missing or invalid.
+These runs do not receive an Entra token, so they cannot open `/admin`. Use a
+real OIDC login with an assigned role to test the admin console locally.
 
 ## Development Workflow
 
@@ -146,11 +165,11 @@ git checkout -b feature/your-feature-name
 TAIC_smart_assistant/
 ├── app.py                 # Main FastAPI/Gradio application
 ├── backend/               # Core backend modules
-│   ├── Assistant.py       # AI assistant logic
-│   ├── AssistantTools.py  # Tools for the assistant
-│   ├── Searching.py       # Search functionality
-│   ├── Storage.py         # Azure storage interfaces
-│   └── Version.py         # Version management
+│   ├── assistant.py       # AI assistant logic
+│   ├── assistant_tools.py # Tools for the assistant
+│   ├── searching.py       # Search functionality
+│   ├── storage.py         # Azure storage interfaces
+│   └── version.py         # Version management
 ├── static/                # Static web assets
 ├── tests/                 # Test suite
 ├── working_files/         # Development utilities

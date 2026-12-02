@@ -47,33 +47,40 @@ jobs:
     
     - name: Determine bump type
       id: bump_type
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BUMP_TYPE: ${{ github.event.inputs.bump_type }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
       run: |
-        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-          echo "type=${{ github.event.inputs.bump_type }}" >> $GITHUB_OUTPUT
+        if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          echo "type=$BUMP_TYPE" >> "$GITHUB_OUTPUT"
         else
-          # Use PR title for bump type, require it to start with major, minor, or patch
-          PR_TITLE="${{ github.event.pull_request.title }}"
+          # Use PR title for bump type, require it to start with major, minor, or patch.
+          # Values arrive via env so shell metacharacters are never evaluated.
           echo "PR title: $PR_TITLE"
-          if echo "$PR_TITLE" | grep -iE '^major'; then
-            echo "type=major" >> $GITHUB_OUTPUT
-          elif echo "$PR_TITLE" | grep -iE '^minor'; then
-            echo "type=minor" >> $GITHUB_OUTPUT
-          elif echo "$PR_TITLE" | grep -iE '^patch'; then
-            echo "type=patch" >> $GITHUB_OUTPUT
+          if printf '%s' "$PR_TITLE" | grep -iqE '^major'; then
+            echo "type=major" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$PR_TITLE" | grep -iqE '^minor'; then
+            echo "type=minor" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$PR_TITLE" | grep -iqE '^patch'; then
+            echo "type=patch" >> "$GITHUB_OUTPUT"
           else
             echo "::error::PR title must start with 'major', 'minor', or 'patch' (case-insensitive)." >&2
             exit 1
           fi
         fi
-    
+
     - name: Check if version already bumped
       id: check_version
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
         CURRENT_VERSION=$(uv version --short)
         echo "Current version: $CURRENT_VERSION"
 
         # Get list of commits in PR — including base
-        COMMITS=$(git rev-list --format=%B --no-merges ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }})
+        COMMITS=$(git rev-list --format=%B --no-merges "$BASE_SHA..$HEAD_SHA")
 
         echo "$COMMITS" | grep -q "Bump version to $CURRENT_VERSION" && \
           echo "already_bumped=true" >> $GITHUB_OUTPUT || \
@@ -81,8 +88,10 @@ jobs:
 
     - name: Bump version
       if: steps.check_version.outputs.already_bumped == 'false'
+      env:
+        BUMP_TYPE: ${{ steps.bump_type.outputs.type }}
       run: |
-        uv version --bump ${{ steps.bump_type.outputs.type }}
+        uv version --bump "$BUMP_TYPE"
         NEW_VERSION=$(uv version --short)
         echo "NEW_VERSION=$NEW_VERSION" >> $GITHUB_ENV
         uv lock
@@ -92,10 +101,12 @@ jobs:
 
     - name: Commit version bump
       if: steps.check_version.outputs.already_bumped == 'false'
+      env:
+        HEAD_REF: ${{ github.head_ref }}
       run: |
-        git add .
+        git add pyproject.toml uv.lock README.md
         git commit -m "Bump version to $NEW_VERSION" || exit 0
-        git push origin "HEAD:refs/heads/${{ github.head_ref }}"
+        git push origin "HEAD:refs/heads/$HEAD_REF"
 
   tag:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

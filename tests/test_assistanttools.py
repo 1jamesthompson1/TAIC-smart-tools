@@ -1,17 +1,24 @@
-"""Tests for the AssistantTools module."""
+"""Tests for the assistant_tools module."""
 
 import asyncio
 import contextvars
 import json
 import os
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pandas as pd
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+from opentelemetry.trace import StatusCode
 
-from backend import AssistantTools
-from backend.AssistantTools import (
-    SearchInput,
+from backend import assistant_tools
+from backend.assistant_tools import (
+    SearchQuery,
     SkillReader,
     ToolCallInput,
     ToolRuntime,
@@ -31,6 +38,12 @@ SEARCH = {
     "modes": ["0"],
     "agencies": ["TAIC"],
 }
+
+TRACE_INPUT_TOKENS = 120
+TRACE_OUTPUT_TOKENS = 30
+TRACE_CACHED_TOKENS = 10
+TRACE_REASONING_TOKENS = 5
+DELEGATE_TOOL_COUNT = 2
 
 
 @pytest.fixture
@@ -128,6 +141,15 @@ def _run(params: dict) -> dict:
     """
     result = analyze_results(search=SEARCH, **params)
     return json.loads(result)
+
+
+def _run_search(**kwargs) -> str:
+    """Call the search tool with the shared nested request model.
+
+    Returns:
+        str: Tool output.
+    """
+    return search(SearchQuery(**kwargs))
 
 
 def test_analyze_groupby_document_type():
@@ -312,7 +334,7 @@ def test_analyze_runs_embedded_search(analysis_searcher: Mock):
     _run({"fn": "size"})
 
     analysis_searcher.knowledge_search.assert_called_once()
-    assert not hasattr(AssistantTools, "_last_results")
+    assert not hasattr(assistant_tools, "_last_results")
 
 
 def test_analyze_limit_requires_grouping():
@@ -395,7 +417,7 @@ def test_search_defaults_exclude_document_for_broad_queries(
     """Broad searches omit document text by default; narrow queries keep it."""
     _configure_searcher(_search_results_frame())
 
-    result = search(
+    result = _run_search(
         query=query,
         limit=limit,
         year_range=(2015, 2026),
@@ -411,7 +433,7 @@ def test_search_explicit_exclude_document_override():
     """An explicit exclude_document=false keeps document text for broad searches."""
     _configure_searcher(_search_results_frame())
 
-    result = search(
+    result = _run_search(
         query="supervision",
         limit=500,
         exclude_document=False,
@@ -432,7 +454,7 @@ def test_search_failure_reports_original_error():
         side_effect=ValueError("No field named safety_issue"),
     )
 
-    result = search(
+    result = _run_search(
         query="",
         year_range=(2020, 2025),
         document_type=["safety_issue"],
@@ -442,6 +464,38 @@ def test_search_failure_reports_original_error():
 
     assert result.startswith("Search failed after")
     assert "No field named safety_issue" in result
+
+
+def test_search_skips_plots_and_escapes_report_values():
+    """Assistant searches skip Plotly work and never emit raw report HTML."""
+    searcher = _configure_searcher(_search_results_frame())
+    searcher.knowledge_search.return_value = (
+        pd.DataFrame(
+            {
+                "document": ["<script>alert(1)</script>"],
+                "agency_id": ["A1"],
+                "url": ["https://example.com/<b>report</b>"],
+            },
+        ),
+        {"total_results": 1, "relevant_results": 1},
+        {},
+    )
+
+    result = _run_search(
+        query="supervision",
+        limit=150,
+        exclude_document=False,
+        year_range=(2015, 2026),
+        document_type=["safety_issue"],
+        modes=["0"],
+        agencies=["TAIC"],
+    )
+
+    assert searcher.knowledge_search.call_args.kwargs["include_plots"] is False
+    assert "<a href" not in result
+    assert "&lt;script&gt;" in result
+    assert "report_url" in result
+    assert "https://example.com/" in result
 
 
 def test_skill_reader_confined_to_skills_dir(tmp_path, monkeypatch):
@@ -461,7 +515,7 @@ def test_skill_reader_confined_to_skills_dir(tmp_path, monkeypatch):
         result = reader.read(skill_name)
         assert result.startswith("Invalid skill name.")
 
-    monkeypatch.setattr(AssistantTools, "SkillReader", lambda: reader)
+    monkeypatch.setattr(assistant_tools, "SkillReader", lambda: reader)
     assert read_skill(skill_name="good") == "GOOD CONTENT"
 
 
@@ -472,7 +526,7 @@ def test_skill_reader_confined_to_skills_dir(tmp_path, monkeypatch):
 def test_tool_execution_search(mock_searcher):
     """Test that search tool actually executes."""
     set_tool_runtime(ToolRuntime(searcher=mock_searcher))
-    result = search(
+    result = _run_search(
         query="safety factor",
         document_type=["safety_issue"],
         year_range=(2010, 2024),
@@ -494,7 +548,7 @@ def test_analyze_accepts_search_input(
 ):
     """Nested search input works as a model or a plain mapping."""
     _configure_searcher(analysis_df)
-    search_value = SearchInput(**SEARCH) if as_model else SEARCH
+    search_value = SearchQuery(**SEARCH) if as_model else SEARCH
 
     result = analyze_results(
         search=search_value,
@@ -532,6 +586,99 @@ def test_delegate_analysis_runs_plain_function():
     call = client.responses.create.call_args.kwargs
     assert "TAIC smart tools" in call["input"]
     assert call["instructions"] == "You are a delegated TAIC analyst."
+
+
+def test_delegate_analysis_traces_agent_tool_and_chat_spans(monkeypatch):
+    """Delegation emits an invoke_agent span with tool and chat children."""
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(
+        assistant_tools.otel_trace,
+        "get_tracer",
+        provider.get_tracer,
+    )
+
+    usage = SimpleNamespace(
+        input_tokens=TRACE_INPUT_TOKENS,
+        output_tokens=TRACE_OUTPUT_TOKENS,
+        input_tokens_details=SimpleNamespace(cached_tokens=TRACE_CACHED_TOKENS),
+        output_tokens_details=SimpleNamespace(
+            reasoning_tokens=TRACE_REASONING_TOKENS,
+        ),
+    )
+    response = SimpleNamespace(
+        id="resp-1",
+        model="test-model",
+        status="completed",
+        output_text="Delegated summary",
+        usage=usage,
+    )
+    client = Mock()
+    client.responses.create.return_value = response
+    set_tool_runtime(
+        ToolRuntime(
+            searcher=Mock(),
+            conversation_id="11111111-1111-1111-1111-111111111111",
+            analysis_client=client,
+            analysis_model="test-model",
+            delegate_system_prompt="You are a delegated TAIC analyst.",
+        ),
+    )
+
+    result = delegate_analysis(
+        tool_calls=[
+            ToolCallInput(
+                name="documentation",
+                arguments={"documents": ["readme"]},
+            ),
+            ToolCallInput(name="not_a_tool", arguments={}),
+        ],
+        instruction="Summarize",
+    )
+
+    assert result == "Delegated summary"
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    parent = spans["invoke_agent TAIC delegated analyst"]
+    assert parent.parent is None
+    assert parent.attributes["gen_ai.operation.name"] == "invoke_agent"
+    assert parent.attributes["gen_ai.agent.id"] == "taic-delegated-analyst"
+    assert (
+        parent.attributes["gen_ai.conversation.id"]
+        == "11111111-1111-1111-1111-111111111111"
+    )
+    assert parent.attributes["taic.delegate.tool.count"] == DELEGATE_TOOL_COUNT
+    assert parent.attributes["taic.delegate.status"] == "partial"
+    assert parent.attributes["taic.delegate.error.count"] == 1
+    assert parent.attributes["gen_ai.usage.input_tokens"] == TRACE_INPUT_TOKENS
+
+    tool_span = spans["execute_tool documentation"]
+    assert tool_span.parent.span_id == parent.context.span_id
+    assert tool_span.attributes["taic.delegate.tool.status"] == "ok"
+    assert tool_span.attributes["taic.delegate.tool.output.chars"] > 0
+
+    failed_span = spans["execute_tool not_a_tool"]
+    assert failed_span.parent.span_id == parent.context.span_id
+    assert failed_span.attributes["taic.delegate.tool.status"] == "error"
+    assert failed_span.status.status_code == StatusCode.ERROR
+
+    chat_span = spans["chat test-model"]
+    assert chat_span.parent.span_id == parent.context.span_id
+    assert chat_span.attributes["gen_ai.usage.input_tokens"] == TRACE_INPUT_TOKENS
+    assert chat_span.attributes["gen_ai.usage.output_tokens"] == TRACE_OUTPUT_TOKENS
+    assert (
+        chat_span.attributes["gen_ai.usage.cache_read.input_tokens"]
+        == TRACE_CACHED_TOKENS
+    )
+    assert (
+        chat_span.attributes["gen_ai.usage.reasoning.output_tokens"]
+        == TRACE_REASONING_TOKENS
+    )
+    assert chat_span.attributes["gen_ai.agent.name"] == "TAIC delegated analyst"
+    assert chat_span.attributes["taic.delegate.output.chars"] > 0
+
+    provider.shutdown()
 
 
 def test_tool_runtime_is_isolated_between_tasks():

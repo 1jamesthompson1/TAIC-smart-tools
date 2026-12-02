@@ -26,8 +26,11 @@ def test_entity_email_uses_mapping():
     """Legacy display-name owners resolve through the supplied map."""
     mapping = {"james thompson": "james.thompson@taic.org.nz"}
 
-    assert migration._entity_email(
-        "James Thompson",
-        mapping,
-        strict=True,
-    ) == "james.thompson@taic.org.nz"
+    assert (
+        migration._entity_email(
+            "James Thompson",
+            mapping,
+            strict=True,
+        )
+        == "james.thompson@taic.org.nz"
+    )

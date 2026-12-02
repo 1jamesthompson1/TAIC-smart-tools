@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 # Configure the test environment before importing app.py: the app refuses
 # development-only switches unless DEV=true.
 os.environ.setdefault("DEV", "true")
+os.environ.setdefault("APP_ENV", "test")
 os.environ["NO_LOGIN"] = "false"
 os.environ["NO_LOGS"] = "false"
 # Keep test runs from exporting traces to Application Insights.
@@ -39,8 +40,8 @@ for _var in (
         )
 
 from app import app as fastapi_app  # noqa: E402
-from backend import Searching  # noqa: E402
-from backend.Assistant import Assistant  # noqa: E402
+from backend import searching  # noqa: E402
+from backend.assistant import Assistant  # noqa: E402
 
 
 @pytest.fixture(scope="session")
@@ -111,8 +112,8 @@ def mock_azure_storage(use_real_services):
     else:
         with (
             patch("app.TableServiceClient") as mock_table_client,
-            patch("app.Storage") as mock_storage,
-            patch("backend.Storage") as mock_backend_storage,
+            patch("app.storage") as mock_storage,
+            patch("backend.storage") as mock_backend_storage,
         ):
             # Mock table client
             mock_client = Mock()
@@ -145,18 +146,18 @@ def mock_azure_storage(use_real_services):
 
 @pytest.fixture(scope="session")
 def mock_searcher(use_real_services):
-    """Mock or use real Searching.Searcher class.
+    """Mock or use real searching.Searcher class.
 
     Yields:
         Searcher instance (real or mock).
     """
     if use_real_services:
-        yield Searching.Searcher(
+        yield searching.Searcher(
             db_uri=os.getenv("VECTORDB_PATH"),
             table_name=os.getenv("VECTORDB_TABLE_NAME"),
         )
     else:
-        with patch("backend.Searching.Searcher") as mock_searcher_class:
+        with patch("backend.searching.Searcher") as mock_searcher_class:
             mock_searcher = Mock()
             mock_searcher.db_version = "test-v1.0"
             mock_searcher.last_updated = "2024-01-01"
@@ -167,6 +168,7 @@ def mock_searcher(use_real_services):
                 "type",
             ]
             mock_searcher.all_document_types_table.count_rows.return_value = 1000
+            mock_searcher.row_count = 1000
             mock_searcher.knowledge_search.return_value = (
                 Mock(),
                 {"total_results": 10, "relevant_results": 5},

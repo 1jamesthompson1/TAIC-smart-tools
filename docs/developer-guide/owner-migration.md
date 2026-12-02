@@ -75,6 +75,3 @@ entity already exists, it skips the row.
 - Old conversation URLs containing display names no longer resolve.
 - Restart the app and verify `/admin` lists and stats.
 - Remove `owner-mapping.json` after verification; it contains identity data.
-
-The admin dashboard excludes `ADMIN_USERS` emails by default; after migration,
-legacy admin conversations are excluded consistently too.

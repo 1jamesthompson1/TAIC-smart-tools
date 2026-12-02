@@ -10,24 +10,17 @@ from datetime import datetime, timezone
 
 from agent_framework import FunctionInvocationConfiguration
 from agent_framework.openai import OpenAIChatClient
-from azure.identity import DefaultAzureCredential
 from rich import print as rich_print
 
-from .assistant_turn import AssistantTurn
-from .AssistantTools import (
+from .assistant_tools import (
+    TOOLS,
     SkillReader,
     ToolRuntime,
-    analyze_results,
-    delegate_analysis,
-    documentation,
-    read_report,
-    read_skill,
     reset_tool_runtime,
-    search,
-    search_report_text,
     set_tool_runtime,
 )
-from .AzureAI import get_openai_client, setup_observability
+from .assistant_turn import AssistantTurn
+from .azure_ai import get_credential, get_openai_client, setup_observability
 from .conversation import ConversationHistory
 
 logger = logging.getLogger(__name__)
@@ -108,21 +101,21 @@ Provide a concise, well-structured analysis that focuses on key findings, patter
             str: Full system prompt.
         """
         return f"""
-You are a expert working at the New Zealand transport accident investigation commission. Your job is to assistant employees of TAIC with their queries.
-The day is {datetime.now(timezone.utc)}. You should respond as if you are a senior accident investigator/research who is speaking to your colleagues.
+You are an expert working at the New Zealand transport accident investigation commission. Your job is to assist employees of TAIC with their queries.
+The day is {datetime.now(timezone.utc).date().isoformat()}. You should respond as if you are a senior accident investigator/research who is speaking to your colleagues.
 Keep your responses short and to the point.
 
 You will be provided the conversation history including any function calls and output you have made.
 Think through the request before acting. If you need more information, call the available functions.
 Once you have enough information, provide a concise and accurate answer based on the information available.
 
-It is recommended to use the `delegate_analysis` tool as much as possible to reduce context window as well as allow effect parallel analysis of the information. Furthermore the `search` tool is one of the most useful as it allows for fuzzy fts seraches and semantic searching of the accident reports.
+It is recommended to use the `delegate_analysis` tool as much as possible to reduce context window as well as allow effective parallel analysis of the information. Furthermore the `search` tool is one of the most useful as it allows for fuzzy FTS searches and semantic searching of the accident reports.
 
 If you reference any reports, ensure you provide the report IDs (preferable to use Agency IDs as they are more user recognizable) as clickable links. If you reference any other document you should provide the document type and document ID.
 
 You are an internal tool and so you are able to explain to the user your system prompts and how you are built as needed. You will be interacting with internal TAIC staff and so you can assume they have a good understanding of the TAIC investigation process and terminology.
 
-For your first bit of reasonning can you please outline how you are going to be completing this task and what steps you will take.
+For your first bit of reasoning can you please outline how you are going to be completing this task and what steps you will take.
 
 ## Skills available
 Here are a list of available skills you can use to help figure out the workflow and procedure to use. You can use the `read_skill` tool to read the full skill description and usage instructions.
@@ -244,15 +237,7 @@ class Assistant:
 
         # Agent Framework infers each tool's name, description, and schema from
         # its signature and docstring.
-        self.tools = [
-            read_skill,
-            search,
-            read_report,
-            documentation,
-            analyze_results,
-            search_report_text,
-            delegate_analysis,
-        ]
+        self.tools = list(TOOLS)
 
         # MAF takes the Azure resource endpoint and appends /openai/v1 itself.
         # The project config stores the full /openai/v1/ base URL, so normalise
@@ -265,9 +250,7 @@ class Assistant:
         # agents created for each user turn.
         self._client = OpenAIChatClient(
             model=self.model,
-            credential=DefaultAzureCredential(
-                exclude_interactive_browser_credential=True,
-            ),
+            credential=get_credential(),
             azure_endpoint=azure_endpoint,
             function_invocation_configuration=FunctionInvocationConfiguration(
                 max_iterations=self.max_turns,
@@ -388,7 +371,7 @@ class Assistant:
             agent_id=self.agent_id,
             model=self.model,
             instructions=AssistantPrompts.system_prompt(
-                rows=self.searcher.all_document_types_table.count_rows(),
+                rows=self.searcher.row_count,
                 last_updated=self.searcher.last_updated,
             ),
             history=history,
@@ -399,6 +382,7 @@ class Assistant:
         runtime = ToolRuntime(
             searcher=self.searcher,
             username=username,
+            conversation_id=conversation_id,
             analysis_client=self.openai_client,
             analysis_model=self.model,
             delegate_system_prompt=AssistantPrompts.delegate_system_prompt(),

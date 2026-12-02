@@ -29,7 +29,9 @@ export function Layout({
         <NavLink to="/searches">Searches</NavLink>
       </nav>
       <main>{children}</main>
-      <p className="footer-note">App version {session.app_version}</p>
+      <p className="footer-note">
+        App version {session.app_version} · environment {session.environment}
+      </p>
     </>
   );
 }

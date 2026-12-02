@@ -7,7 +7,7 @@ import lancedb
 import pandas as pd
 import pytest
 
-from backend.Searching import Searcher, SearchParams
+from backend.searching import Searcher, SearchParams
 
 
 class TestSearching:
@@ -301,3 +301,32 @@ class TestWhereStatement:
         results = table.search(None).where(where, prefilter=True).limit(10).to_pandas()
 
         assert results["occurrence_type"].tolist() == ["pilot's error"]
+
+    def test_injection_payloads_are_escaped_in_all_string_filters(self):
+        """User-controlled filter values cannot break out of their SQL literal."""
+        payload = "' OR '1'='1"
+        where = self._build_where(
+            modes=[f"0{payload}"],
+            agencies=[f"TAIC{payload}"],
+            location=f"Auckland{payload}",
+            report_ids=[f"R1{payload}"],
+            agency_ids=[f"A1{payload}"],
+        )
+
+        escaped = "'' OR ''1''=''1"
+        assert f"0{escaped}" in where
+        assert f"TAIC{escaped}" in where
+        assert f"Auckland{escaped}" in where
+        assert f"R1{escaped}" in where
+        assert f"A1{escaped}" in where
+        assert payload not in where
+
+    def test_metadata_filter_injection_is_escaped(self):
+        """Metadata filters escape quotes before becoming LIKE patterns."""
+        where = self._build_where(metadata_filter="occurrence' OR 'x")
+        assert "occurrence'' OR ''x" in where
+
+        where = self._build_where(
+            metadata_filter="aircraft.type=jet' OR '1'='1",
+        )
+        assert "jet'' OR ''1''=''1" in where

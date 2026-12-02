@@ -7,7 +7,7 @@ There are a number of smaller utility modules that provide functionality for the
 
 The Version module manages application versioning and compatibility.
 
-::: backend.Version
+::: backend.version
     options:
       show_root_heading: true
       show_source: true
@@ -18,7 +18,7 @@ The Version module manages application versioning and compatibility.
 
 The Storage module handles all Azure Storage interactions.
 
-::: backend.Storage
+::: backend.storage
     options:
       show_root_heading: true
       show_source: true

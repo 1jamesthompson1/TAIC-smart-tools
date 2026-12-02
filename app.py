@@ -14,16 +14,23 @@ from azure.data.tables import TableServiceClient
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from starlette.config import Config
+from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import RedirectResponse
 from starlette.staticfiles import StaticFiles
 from starlette.status import HTTP_302_FOUND
 
-from backend import Assistant, Searching, Storage
+from backend import assistant, searching, storage
 from backend.admin import api as admin_api
-from backend.admin.service import UserIdentityError, user_identity
-from backend.AzureAI import setup_observability
+from backend.admin.service import (
+    UserIdentityError,
+    current_admin,
+    dev_email,
+    user_identity,
+)
+from backend.azure_ai import setup_observability
 from backend.gradio_ui import is_dev_mode, mount_ui
+from backend.version import get_environment, is_production
 
 # Structured logging: INFO for our code, WARNING for noisy deps.
 # Use a clear format with timestamp/level/name for prod debugging.
@@ -47,9 +54,9 @@ logging.getLogger("azure.data.tables").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 # Keep LanceDB and embedding logs at INFO for diagnostics
-logging.getLogger("backend.Searching").setLevel(logging.INFO)
-logging.getLogger("backend.AssistantTools").setLevel(logging.INFO)
-logging.getLogger("backend.Assistant").setLevel(logging.INFO)
+logging.getLogger("backend.searching").setLevel(logging.INFO)
+logging.getLogger("backend.assistant_tools").setLevel(logging.INFO)
+logging.getLogger("backend.assistant").setLevel(logging.INFO)
 
 # Never let a local .env override configuration injected by the platform.
 dotenv.load_dotenv(override=False)
@@ -60,12 +67,44 @@ _log = logging.getLogger(__name__)
 
 
 def validate_runtime_config() -> None:
-    """Refuse development-only switches unless DEV=true.
+    """Enforce production safety settings before the app starts.
+
+    Staging, production, and unknown environments are treated as production.
+    Production refuses DEV=true and requires a stable SESSION_SECRET_KEY.
+    Development-only switches also fail closed unless DEV=true.
 
     Raises:
-        RuntimeError: If NO_LOGIN or NO_LOGS is enabled without DEV=true.
+        RuntimeError: If a production safeguard or DEV switch rule is violated.
     """
-    if is_dev_mode():
+    environment = get_environment()
+    production = is_production()
+    dev_mode = is_dev_mode()
+    _log.info(
+        "Runtime environment: %s (production safeguards: %s)",
+        environment,
+        "enabled" if production else "disabled",
+    )
+
+    if production:
+        if dev_mode:
+            msg = (
+                f"DEV=true is not allowed in the {environment} environment. "
+                "Refusing to start with development mode enabled."
+            )
+            raise RuntimeError(msg)
+        if not os.getenv("SESSION_SECRET_KEY"):
+            msg = (
+                "SESSION_SECRET_KEY must be set in production. "
+                f"Refusing to start in the {environment} environment without it."
+            )
+            raise RuntimeError(msg)
+
+    if dev_mode:
+        if os.getenv("NO_LOGIN", "false").strip().lower() == "true":
+            try:
+                dev_email()
+            except UserIdentityError as exc:
+                raise RuntimeError(str(exc)) from exc
         _log.warning(
             "DEV=true: development mode enabled (NO_LOGIN/NO_LOGS may be active). "
             "Never use this in production.",
@@ -91,15 +130,15 @@ static_path = Path(__file__).parent / "static"
 
 # Azure Storage is Microsoft Entra / managed-identity only. Shared-key and
 # connection-string authentication is intentionally not supported.
-Storage.warn_if_shared_key_configured()
+storage.warn_if_shared_key_configured()
 _log.info(
     "[bold green]✓ Initializing Azure Storage connection (managed identity)[/bold green]",
 )
 client = TableServiceClient(
-    endpoint=Storage.get_table_endpoint(),
-    credential=Storage.get_storage_credential(),
+    endpoint=storage.get_table_endpoint(),
+    credential=storage.get_storage_credential(),
 )
-blob_target = Storage.build_blob_service_client()
+blob_target = storage.build_blob_service_client()
 knowledgesearchlogs_table_name = os.getenv("KNOWLEDGE_SEARCH_LOGS_TABLE_NAME")
 conversation_metadata_table_name = os.getenv("CONVERSATION_METADATA_TABLE_NAME")
 conversation_container_name = os.getenv("CONVERSATION_CONTAINER_NAME")
@@ -137,21 +176,21 @@ chatlogs = client.create_table_if_not_exists(
 )
 
 # Initialize Blob Storage clients
-conversation_blob_store = Storage.ConversationBlobStore(
+conversation_blob_store = storage.ConversationBlobStore(
     blob_target,
     conversation_container_name,
 )
-knowledge_search_blob_store = Storage.KnowledgeSearchBlobStore(
+knowledge_search_blob_store = storage.KnowledgeSearchBlobStore(
     blob_target,
     knowledge_search_container_name,
 )
 
 # Initialize metadata stores
-conversation_store = Storage.ConversationMetadataStore(
+conversation_store = storage.ConversationMetadataStore(
     chatlogs,
     conversation_blob_store,
 )
-knowledge_search_store = Storage.KnowledgeSearchMetadataStore(
+knowledge_search_store = storage.KnowledgeSearchMetadataStore(
     knowledgesearchlogs,
     knowledge_search_blob_store,
 )
@@ -159,19 +198,43 @@ knowledge_search_store = Storage.KnowledgeSearchMetadataStore(
 _log.info("[bold green]✓ All storage systems initialized[/bold green]")
 
 app = FastAPI()
-
-app.mount("/static", StaticFiles(directory="static"), name="static")
-app.mount(
-    "/documentation",
-    StaticFiles(directory="site", html=True),
-    name="documentation",
+# Same-origin only. Adding our own CORSMiddleware also stops Gradio's parent
+# CORS middleware from reflecting arbitrary origins with credentials.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[],
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
 )
+
+app.mount("/static", StaticFiles(directory=static_path), name="static")
+docs_path = Path(__file__).parent / "site"
+if docs_path.is_dir():
+    app.mount(
+        "/documentation",
+        StaticFiles(directory=docs_path, html=True),
+        name="documentation",
+    )
+else:
+    _log.warning(
+        "Documentation site not found at %s; /documentation will be unavailable",
+        docs_path,
+    )
 
 # Azure AD OAuth settings
 AZURE_CLIENT_ID = os.getenv("CLIENT_ID")
 AZURE_CLIENT_SECRET = os.getenv("CLIENT_SECRET")
 AZURE_TENANT_ID = os.getenv("TENANT_ID")
-SECRET_KEY = os.urandom(24)
+# Session signing key. Production deployments must provide a stable value;
+# validate_runtime_config() has already refused to start without it.
+SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY")
+if not SESSION_SECRET_KEY:
+    SESSION_SECRET_KEY = os.urandom(24).hex()
+    _log.warning(
+        "SESSION_SECRET_KEY is not set; using a random key for this "
+        "non-production run. Sessions will reset when the app restarts.",
+    )
 
 config_data = {
     "AZURE_CLIENT_ID": AZURE_CLIENT_ID,
@@ -193,16 +256,22 @@ oauth.register(
     client_kwargs={"scope": "openid profile email"},
 )
 
-app.add_middleware(SessionMiddleware, secret_key=SECRET_KEY)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET_KEY,
+    max_age=14 * 24 * 60 * 60,
+    same_site="lax",
+    https_only=is_production(),
+)
 
 
 # Dependency to get the current user
 def get_user(request: Request):
     """Get the current user's email address from the session.
 
-    Developer no-login mode: return DEV_USERNAME and set the session. The
-    identity must be a valid email; missing email claims are treated as an
-    authentication error rather than falling back to a display name.
+    Developer no-login mode: use the required DEV_EMAIL identity and set the
+    session. Missing or invalid identities are treated as an authentication
+    error rather than falling back to a placeholder.
 
     Returns:
         str: Email address of the current user.
@@ -213,22 +282,21 @@ def get_user(request: Request):
     if os.getenv("NO_LOGIN", "false").strip().lower() == "true":
         # Startup validation already enforces this, but keep a request-time
         # guard so a misconfigured deployment cannot silently disable auth.
-        if not is_dev_mode():
+        if not is_dev_mode() or is_production():
             raise HTTPException(
                 status_code=500,
-                detail="NO_LOGIN requires DEV=true",
+                detail="NO_LOGIN is disabled outside non-production environments",
             )
-        dev_username = os.getenv("DEV_USERNAME", "devuser")
-        # Try to ensure session user is available for code paths that read it
-        request.session["user"] = {
-            "name": dev_username,
-            "preferred_username": dev_username,
-            "email": dev_username,
-        }
         try:
-            return user_identity(request.session["user"])
+            email = dev_email()
         except UserIdentityError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        request.session["user"] = {
+            "name": email,
+            "preferred_username": email,
+            "email": email,
+        }
+        return email
 
     user = request.session.get("user")
     if user:
@@ -262,7 +330,7 @@ def logout(request: Request):
     Returns:
         RedirectResponse to the home page.
     """
-    request.session.pop("user", None)
+    request.session.clear()
     return RedirectResponse(url="/")
 
 
@@ -293,6 +361,7 @@ async def auth(request: Request):
         user = await oauth.azure.parse_id_token(token, token["userinfo"]["nonce"])
     except OAuthError:
         return RedirectResponse(url="/")
+    request.session.clear()
     request.session["user"] = user
     return RedirectResponse(url="/")
 
@@ -302,12 +371,12 @@ async def auth(request: Request):
 # Application services and Gradio UI
 #
 # =====================================================================
-searching_instance = Searching.Searcher(
+searching_instance = searching.Searcher(
     db_uri=os.getenv("VECTORDB_PATH"),
     table_name=os.getenv("VECTORDB_TABLE_NAME"),
 )
 
-assistant_instance = Assistant.Assistant(
+assistant_instance = assistant.Assistant(
     openai_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
     model=os.getenv("OPENAI_MODEL"),
     searcher=searching_instance,
@@ -350,26 +419,46 @@ if (frontend_dist / "assets").is_dir():
     )
 
 
-@app.get("/admin", include_in_schema=False)
-@app.get("/admin/{path:path}", include_in_schema=False)
-def admin_spa(path: str = ""):  # noqa: ARG001
-    """Serve the admin SPA shell.
+@app.get("/admin", include_in_schema=False, response_model=None)
+@app.get("/admin/{path:path}", include_in_schema=False, response_model=None)
+def admin_spa(request: Request, path: str = ""):  # noqa: ARG001
+    """Serve the admin SPA shell to allowlisted admins only.
 
     Args:
+        request: Current request.
         path: Client-side route path.
 
     Returns:
-        FileResponse | HTMLResponse: SPA shell or a build-instruction page.
+        FileResponse | HTMLResponse | RedirectResponse: SPA shell, build
+        instruction page, or a redirect for users without admin access.
     """
+    if current_admin(request) is None:
+        target = "/tools" if request.session.get("user") else "/login-page"
+        return RedirectResponse(url=target)
     index = frontend_dist / "index.html"
     if index.is_file():
         return FileResponse(
             index,
-            headers={"Cache-Control": "no-cache"},
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": (
+                    "default-src 'self'; script-src 'self'; style-src 'self'; "
+                    "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+                    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+                ),
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+            },
         )
     return HTMLResponse(
         "The admin frontend has not been built. Run `npm install && npm run build` in frontend/.",
         status_code=503,
+        headers={
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

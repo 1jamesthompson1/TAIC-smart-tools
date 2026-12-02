@@ -3,6 +3,7 @@ __pycache__
 .gradio
 vectordb/*
 workbench/*
+!workbench/migrate_conversation_owners.py
 
 # Testing artifacts
 .pytest_cache/

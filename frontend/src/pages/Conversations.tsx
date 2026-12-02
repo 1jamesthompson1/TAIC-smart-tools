@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { apiFetch } from "../api";
-import { money, number, text } from "../format";
+import { moneyNZD, number, text } from "../format";
 import type { ConversationRow, Paginated } from "../types";
 
 export function ConversationsPage() {
@@ -121,7 +121,7 @@ export function ConversationsPage() {
                   <td>{row.username}</td>
                   <td>{number(row.message_count)}</td>
                   <td>{number(row.trace_tokens ?? 0)}</td>
-                  <td>{money(row.trace_cost)}</td>
+                  <td>{moneyNZD(row.trace_cost, data?.nzd_per_usd)}</td>
                   <td className="muted small nowrap">{row.created_at}</td>
                   <td className="muted small nowrap">{row.last_updated}</td>
                   <td>

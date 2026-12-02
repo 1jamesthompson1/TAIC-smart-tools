@@ -7,8 +7,11 @@ import contextlib
 import json
 import logging
 import os
+import threading
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
+from typing import Any
 
 import pandas as pd
 import plotly.io
@@ -17,10 +20,57 @@ from azure.data.tables import TableClient
 from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobServiceClient
 
+from .azure_ai import get_credential
+
 logger = logging.getLogger(__name__)
 
-from . import Searching, Version  # noqa: E402
-from .conversation import ConversationHistory  # noqa: E402
+from . import searching, version  # noqa: E402
+from .conversation import ChatEntry, ConversationHistory  # noqa: E402
+
+# Admin dashboards scan entire tables. Cache the scan briefly so navigating
+# between admin pages does not rescan Table Storage on every request. Mutations
+# through this process invalidate the cache immediately.
+_ADMIN_SCAN_CACHE_SECONDS = 30
+
+
+def _cached_admin_scan(
+    cache: dict[str, tuple[float, list[dict]]],
+    lock: threading.Lock,
+    key: str,
+    loader,
+) -> list[dict]:
+    """Return a cached admin scan, or run and cache the loader.
+
+    Parameters:
+        cache: Per-store cache mapping keys to expiry and rows.
+        lock: Lock protecting the cache.
+        key: Cache key.
+        loader: Zero-argument callable returning rows.
+
+    Returns:
+        list[dict]: Cached or freshly loaded rows.
+    """
+    now = time.monotonic()
+    with lock:
+        hit = cache.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+    rows = loader()
+    with lock:
+        cache[key] = (now + _ADMIN_SCAN_CACHE_SECONDS, rows)
+    return rows
+
+
+def _copy_rows(rows: list[dict]) -> list[dict]:
+    """Return shallow copies so callers cannot mutate cached rows.
+
+    Parameters:
+        rows: Cached rows.
+
+    Returns:
+        list[dict]: Copied rows.
+    """
+    return [dict(row) for row in rows]
 
 
 def warn_if_shared_key_configured() -> None:
@@ -57,7 +107,7 @@ def get_storage_credential() -> DefaultAzureCredential:
     Returns:
         DefaultAzureCredential: Credential for Azure Storage data-plane access.
     """
-    return DefaultAzureCredential(exclude_interactive_browser_credential=True)
+    return get_credential()
 
 
 def get_table_endpoint() -> str:
@@ -307,7 +357,11 @@ class KnowledgeSearchBlobStore(BaseBlobStore):
         blob_name = self._get_blob_name(username, search_id)
         return self.store_blob(blob_name, search_data)
 
-    def retrieve_search_blob(self, username: str, search_id: str) -> list[dict] | None:
+    def retrieve_search_blob(
+        self,
+        username: str,
+        search_id: str,
+    ) -> dict | list | None:
         """Retrieve knowledge search data from blob storage.
 
         Args:
@@ -347,15 +401,47 @@ def _user_message_count(history: ConversationHistory | list[dict]) -> int:
         return history.user_message_count
     count = 0
     for item in history:
-        if not isinstance(item, dict):
+        try:
+            entry = ChatEntry.from_storage(item)
+        except (TypeError, ValueError):
             continue
-        role = item.get("role")
-        if role is None:
-            display = item.get("display")
-            role = display.get("role") if isinstance(display, dict) else None
-        if role == "user":
+        if entry.role == "user":
             count += 1
     return count
+
+
+def _parse_stored_timestamp(value: Any) -> datetime | None:
+    """Parse a stored timestamp without failing the surrounding list query.
+
+    Table Storage rows written by older versions can have missing or malformed
+    timestamps. A bad row should sort to the bottom, not break the whole list.
+
+    Args:
+        value: Stored datetime or timestamp string.
+
+    Returns:
+        datetime | None: Aware UTC datetime, or None when the value is invalid.
+    """
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:  # noqa: PERF203 - a few known formats only
+            continue
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _timestamp_sort_key(value: Any) -> datetime:
+    """Return a sortable UTC datetime for a possibly malformed stored value."""
+    return _parse_stored_timestamp(value) or datetime.min.replace(tzinfo=timezone.utc)
 
 
 class ConversationMetadataStore:
@@ -373,6 +459,13 @@ class ConversationMetadataStore:
         """
         self.table_client = table_client
         self.blob_store = blob_store
+        self._scan_cache: dict[str, tuple[float, list[dict]]] = {}
+        self._scan_cache_lock = threading.Lock()
+
+    def _invalidate_scan_cache(self) -> None:
+        """Drop cached admin scans after a write."""
+        with self._scan_cache_lock:
+            self._scan_cache.clear()
 
     def create_or_update_conversation(
         self,
@@ -434,13 +527,14 @@ class ConversationMetadataStore:
             "created_at": existing_entity.get("created_at", now)
             if existing_entity
             else now,
-            "app_version": Version.get_display_version(),
+            "app_version": version.get_display_version(),
             "db_version": db_version,
             "deleted": False,
         }
 
         # Upsert the entity (create or update)
         self.table_client.upsert_entity(entity=entity)
+        self._invalidate_scan_cache()
 
         return True
 
@@ -455,7 +549,8 @@ class ConversationMetadataStore:
         """
         # Get metadata from Table Storage only
         entities = self.table_client.query_entities(
-            query_filter=f"PartitionKey eq '{username}' and deleted ne true",
+            query_filter="PartitionKey eq @username and deleted ne true",
+            parameters={"username": username},
         )
 
         conversations = [
@@ -472,12 +567,9 @@ class ConversationMetadataStore:
             for entity in entities
         ]
 
-        # Sort by last updated
+        # Sort by last updated; malformed rows are kept and sorted last.
         conversations.sort(
-            key=lambda x: datetime.strptime(
-                x["last_updated"],
-                "%Y-%m-%d %H:%M:%S",
-            ).replace(tzinfo=timezone.utc),
+            key=lambda x: _timestamp_sort_key(x.get("last_updated")),
             reverse=True,
         )
 
@@ -551,11 +643,43 @@ class ConversationMetadataStore:
         Returns:
             list[dict]: Conversation metadata, newest first.
         """
-        entities = list(self.table_client.query_entities("PartitionKey ne ''"))
+        records = _cached_admin_scan(
+            self._scan_cache,
+            self._scan_cache_lock,
+            "all_conversations",
+            self._load_all_conversations,
+        )
+        if include_deleted:
+            return _copy_rows(records)
+        return _copy_rows([record for record in records if not record["deleted"]])
+
+    def _load_all_conversations(self) -> list[dict]:
+        """Scan every conversation metadata row.
+
+        Returns:
+            list[dict]: Conversation metadata, newest first.
+        """
+        entities = list(
+            self.table_client.query_entities(
+                "PartitionKey ne ''",
+                select=[
+                    "PartitionKey",
+                    "RowKey",
+                    "conversation_title",
+                    "message_count",
+                    "user_message_count",
+                    "created_at",
+                    "last_updated",
+                    "deleted",
+                    "deleted_at",
+                    "blob_name",
+                    "app_version",
+                    "db_version",
+                ],
+            ),
+        )
         records: list[dict] = []
         for entity in entities:
-            if entity.get("deleted", False) and not include_deleted:
-                continue
             username = str(entity.get("PartitionKey", ""))
             conversation_id = str(entity.get("RowKey", ""))
             records.append(
@@ -581,16 +705,10 @@ class ConversationMetadataStore:
                 },
             )
 
-        def sort_key(record: dict) -> datetime:
-            try:
-                return datetime.strptime(
-                    record["last_updated"],
-                    "%Y-%m-%d %H:%M:%S",
-                ).replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                return datetime.min.replace(tzinfo=timezone.utc)
-
-        records.sort(key=sort_key, reverse=True)
+        records.sort(
+            key=lambda record: _timestamp_sort_key(record.get("last_updated")),
+            reverse=True,
+        )
         return records
 
     def restore_conversation(self, username: str, conversation_id: str) -> bool:
@@ -627,6 +745,7 @@ class ConversationMetadataStore:
                 username,
             )
             return False
+        self._invalidate_scan_cache()
         return True
 
     def purge_conversation(self, username: str, conversation_id: str) -> bool:
@@ -639,7 +758,6 @@ class ConversationMetadataStore:
         Returns:
             bool: True when the metadata row was removed.
         """
-        self.blob_store.delete_conversation_blob(username, conversation_id)
         try:
             self.table_client.delete_entity(
                 partition_key=username,
@@ -654,6 +772,14 @@ class ConversationMetadataStore:
                 username,
             )
             return False
+        if not self.blob_store.delete_conversation_blob(username, conversation_id):
+            logger.warning(
+                "Conversation %s for user %s was removed from metadata but its "
+                "blob was missing or could not be deleted",
+                conversation_id,
+                username,
+            )
+        self._invalidate_scan_cache()
         return True
 
     def delete_conversation(self, username: str, conversation_id: str) -> bool:
@@ -692,6 +818,7 @@ class ConversationMetadataStore:
                     username,
                 )
                 return False
+            self._invalidate_scan_cache()
             return True
 
 
@@ -710,33 +837,44 @@ class KnowledgeSearchMetadataStore:
         """
         self.table_client = table_client
         self.blob_store = blob_store
+        self._scan_cache: dict[str, tuple[float, list[dict]]] = {}
+        self._scan_cache_lock = threading.Lock()
+
+    def _invalidate_scan_cache(self) -> None:
+        """Drop cached admin scans after a write."""
+        with self._scan_cache_lock:
+            self._scan_cache.clear()
 
     def store_search_log(  # noqa: PLR0913, PLR0917
         self,
         username: str,
         search_id: str,
-        search_settings: Searching.SearchParams,
+        search_settings: searching.SearchParams | None,
         relevance: float,
-        results_info: dict,
-        results: pd.DataFrame,
-        plots: dict,
-        download_dict: dict,
+        results_info: dict | None,
+        results: pd.DataFrame | None,
+        plots: dict | None,
+        download_dict: dict | None,
         message: str,
         error_info: dict | None = None,
     ) -> bool:
         """Store knowledge search: blob for detailed data, Table Storage for metadata.
 
+        Failed searches may not have search settings, results, plots, or a
+        downloadable result set. They must still produce a metadata row and a
+        blob so the admin error view can see them.
+
         Args:
             username (str): Username of the search owner
             search_id (str): Unique identifier for the search
-            search_settings (Searching.SearchParams): Search parameters and settings
+            search_settings (searching.SearchParams | None): Search parameters
             relevance (float): Relevance score for the search
-            results_info (dict): Information about search results (count, relevance, etc.)
-            results (pd.DataFrame): DataFrame with detailed search results
-            plots (dict): Plotly figures for search analytics
-            download_dict (dict): Data for download/export
+            results_info (dict | None): Information about search results
+            results (pd.DataFrame | None): DataFrame with detailed results
+            plots (dict | None): Plotly figures for search analytics
+            download_dict (dict | None): Data for download/export
             message (str): Search result message
-            error_info (dict): Error information if search failed
+            error_info (dict | None): Error information if search failed
 
         Returns:
             True if successful, False otherwise
@@ -744,21 +882,50 @@ class KnowledgeSearchMetadataStore:
         # convert each plot to json serializable format
         plots_serializable = {
             key: plot.to_json() if plot is not None else None
-            for key, plot in plots.items()
+            for key, plot in (plots or {}).items()
         }
 
+        download_payload = download_dict or {}
+        settings = download_payload.get("settings") or search_settings
+        if isinstance(settings, searching.SearchParams):
+            settings_payload = settings._asdict()
+        elif isinstance(settings, dict):
+            settings_payload = settings
+        else:
+            settings_payload = None
+
+        download_results = download_payload.get("results")
+        if isinstance(download_results, pd.DataFrame):
+            download_results_payload = download_results.to_dict(orient="records")
+        elif download_results is not None:
+            download_results_payload = download_results
+        else:
+            download_results_payload = []
+
+        search_start_time = download_payload.get("search_start_time")
+        search_start_time_payload = (
+            search_start_time.isoformat()
+            if isinstance(search_start_time, datetime)
+            else search_start_time
+        )
+
         download_dict_serializable = {
-            "settings": download_dict["settings"]._asdict(),
-            "results": download_dict["results"].to_dict(orient="records"),
-            "search_start_time": download_dict["search_start_time"].isoformat(),
-            "username": download_dict["username"],
+            "settings": settings_payload,
+            "results": download_results_payload,
+            "search_start_time": search_start_time_payload,
+            "username": download_payload.get("username", username),
         }
 
         blob_data = {
-            "results": results.to_dict(orient="records"),
+            "results": (
+                results.to_dict(orient="records")
+                if isinstance(results, pd.DataFrame)
+                else []
+            ),
             "plots": plots_serializable,
             "download_dict": download_dict_serializable,
-            "message": message,
+            "message": message or "",
+            "error": error_info or None,
         }
 
         # Store detailed data in blob storage
@@ -773,15 +940,22 @@ class KnowledgeSearchMetadataStore:
         # 2. Store lightweight metadata in Table Storage
         now = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
+        results_info = results_info or {}
         entity = {
             "PartitionKey": username,
             "RowKey": search_id,
-            "query": search_settings.query[:100],  # Truncate for table storage
-            "search_type": search_settings.search_type,
-            "year_range": str(search_settings.year_range),
-            "document_types": str(search_settings.document_type),
-            "modes": str(search_settings.modes),
-            "agencies": str(search_settings.agencies),
+            "query": search_settings.query[:100] if search_settings else "",
+            "search_type": (
+                str(search_settings.search_type)
+                if search_settings and search_settings.search_type
+                else ""
+            ),
+            "year_range": str(search_settings.year_range) if search_settings else "",
+            "document_types": (
+                str(search_settings.document_type) if search_settings else ""
+            ),
+            "modes": str(search_settings.modes) if search_settings else "",
+            "agencies": str(search_settings.agencies) if search_settings else "",
             "relevance_threshold": relevance,
             "total_results": results_info.get("total_results", 0),
             "relevant_results": results_info.get("relevant_results", 0),
@@ -792,11 +966,12 @@ class KnowledgeSearchMetadataStore:
             "blob_name": blob_name,
             "search_timestamp": now,
             "created_at": now,
-            "app_version": Version.get_display_version(),
+            "app_version": version.get_display_version(),
         }
 
         # Store metadata
         self.table_client.create_entity(entity=entity)
+        self._invalidate_scan_cache()
 
         return True
 
@@ -816,7 +991,8 @@ class KnowledgeSearchMetadataStore:
         """
         # Get metadata from Table Storage only
         entities = self.table_client.query_entities(
-            query_filter=f"PartitionKey eq '{username}'",
+            query_filter="PartitionKey eq @username",
+            parameters={"username": username},
         )
 
         searches = [
@@ -836,12 +1012,11 @@ class KnowledgeSearchMetadataStore:
             for entity in entities
         ]
 
-        # Sort by search timestamp (most recent first)
+        # Sort by search timestamp (most recent first); malformed rows sort last.
         searches.sort(
-            key=lambda x: datetime.strptime(
-                x["search_timestamp"],
-                "%Y-%m-%d %H:%M:%S",
-            ).replace(tzinfo=timezone.utc),
+            key=lambda x: _timestamp_sort_key(
+                x.get("search_timestamp") or x.get("created_at"),
+            ),
             reverse=True,
         )
 
@@ -860,7 +1035,39 @@ class KnowledgeSearchMetadataStore:
         Returns:
             list[dict]: Search metadata, newest first.
         """
-        entities = list(self.table_client.query_entities("PartitionKey ne ''"))
+        records = _cached_admin_scan(
+            self._scan_cache,
+            self._scan_cache_lock,
+            "all_search_logs",
+            self._load_all_search_logs,
+        )
+        return _copy_rows(records)
+
+    def _load_all_search_logs(self) -> list[dict]:
+        """Scan every search metadata row.
+
+        Returns:
+            list[dict]: Search metadata, newest first.
+        """
+        entities = list(
+            self.table_client.query_entities(
+                "PartitionKey ne ''",
+                select=[
+                    "PartitionKey",
+                    "RowKey",
+                    "query",
+                    "search_type",
+                    "total_results",
+                    "relevant_results",
+                    "has_error",
+                    "error_message",
+                    "search_timestamp",
+                    "created_at",
+                    "blob_name",
+                    "app_version",
+                ],
+            ),
+        )
         records: list[dict] = []
         for entity in entities:
             username = str(entity.get("PartitionKey", ""))
@@ -881,17 +1088,12 @@ class KnowledgeSearchMetadataStore:
                 },
             )
 
-        def sort_key(record: dict) -> datetime:
-            value = record.get("search_timestamp") or record.get("created_at")
-            try:
-                return datetime.strptime(
-                    value,
-                    "%Y-%m-%d %H:%M:%S",
-                ).replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                return datetime.min.replace(tzinfo=timezone.utc)
-
-        records.sort(key=sort_key, reverse=True)
+        records.sort(
+            key=lambda record: _timestamp_sort_key(
+                record.get("search_timestamp") or record.get("created_at"),
+            ),
+            reverse=True,
+        )
         return records
 
     def load_detailed_search(self, username: str, search_id: str) -> dict | None:
@@ -913,21 +1115,49 @@ class KnowledgeSearchMetadataStore:
         # Get full detailed data from blob storage
         results_dict = self.blob_store.retrieve_search_blob(username, search_id)
 
-        if results_dict is None:
+        if not isinstance(results_dict, dict):
             return None
 
-        results_df = pd.DataFrame.from_dict(results_dict["results"])
-        download_dict = results_dict["download_dict"]
-        download_dict["search_start_time"] = datetime.fromisoformat(
-            download_dict["search_start_time"],
-        )
-        download_dict["results"] = pd.DataFrame.from_dict(download_dict["results"])
-        download_dict["settings"] = Searching.SearchParams(**download_dict["settings"])
+        results_df = pd.DataFrame.from_dict(results_dict.get("results") or [])
+        raw_download = results_dict.get("download_dict")
+        download_dict = dict(raw_download) if isinstance(raw_download, dict) else {}
 
-        message = results_dict["message"]
+        raw_settings = download_dict.get("settings")
+        if isinstance(raw_settings, dict):
+            try:
+                download_dict["settings"] = searching.SearchParams(**raw_settings)
+            except (TypeError, ValueError):
+                logger.warning("Invalid stored search settings for %s", search_id)
+                download_dict["settings"] = None
+        else:
+            download_dict["settings"] = None
+
+        raw_download_results = download_dict.get("results")
+        download_dict["results"] = (
+            pd.DataFrame.from_dict(raw_download_results)
+            if isinstance(raw_download_results, list)
+            else pd.DataFrame()
+        )
+
+        raw_start_time = download_dict.get("search_start_time")
+        if isinstance(raw_start_time, str):
+            try:
+                download_dict["search_start_time"] = datetime.fromisoformat(
+                    raw_start_time,
+                )
+            except ValueError:
+                download_dict["search_start_time"] = None
+        else:
+            download_dict["search_start_time"] = raw_start_time
+        download_dict.setdefault("username", username)
+
+        message = results_dict.get("message", "")
+        raw_plots = results_dict.get("plots")
+        if not isinstance(raw_plots, dict):
+            raw_plots = {}
         plots = {
             key: plotly.io.from_json(plot_dict) if plot_dict is not None else None
-            for key, plot_dict in results_dict["plots"].items()
+            for key, plot_dict in (raw_plots or {}).items()
         }
         logger.info(
             "Loaded detailed search %s: settings=%r",
@@ -962,5 +1192,6 @@ class KnowledgeSearchMetadataStore:
             partition_key=username,
             row_key=search_id,
         )
+        self._invalidate_scan_cache()
 
         return True

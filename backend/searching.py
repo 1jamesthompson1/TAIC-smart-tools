@@ -13,21 +13,23 @@ from typing import ClassVar, Literal, NamedTuple
 
 # Context var so embedding logs can include user even though LanceDB calls
 # generate_embeddings without explicit user param.
-_current_user: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_user", default=None)
+_current_user: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "current_user",
+    default=None,
+)
 
 import lancedb  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import plotly.express as px  # noqa: E402
 import plotly.graph_objects as go  # noqa: E402
-from azure.identity import DefaultAzureCredential  # noqa: E402
 from lancedb.embeddings.base import TextEmbeddingFunction  # noqa: E402
 from lancedb.embeddings.registry import register  # noqa: E402
 from lancedb.embeddings.utils import TEXT  # noqa: E402
 from rich import print as rich_print  # noqa: E402
 from rich import table  # noqa: E402
 
-from .AzureAI import get_openai_client  # noqa: E402
+from .azure_ai import get_credential, get_openai_client  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +218,8 @@ class AzureAITextEmbeddingFunction(TextEmbeddingFunction):
                     rs = future.result(timeout=embed_timeout)
             except FutureTimeoutError:
                 elapsed = time.perf_counter() - batch_start
-                logger.exception("Embedding batch %d/%d TIMEOUT after %.2fs (timeout=%ds model=%s%s). "
+                logger.exception(
+                    "Embedding batch %d/%d TIMEOUT after %.2fs (timeout=%ds model=%s%s). "
                     "Azure endpoint: %s — check AZURE_OPENAI_ENDPOINT / network / managed identity role.",
                     batch_idx,
                     total_batches,
@@ -225,7 +228,7 @@ class AzureAITextEmbeddingFunction(TextEmbeddingFunction):
                     self.name,
                     user_suffix,
                     os.getenv("AZURE_OPENAI_ENDPOINT", "<not set>"),
-                    )
+                )
                 msg = (
                     f"Embedding request timed out after {embed_timeout}s "
                     f"(batch {batch_idx}/{total_batches}, model={self.name}). "
@@ -234,13 +237,14 @@ class AzureAITextEmbeddingFunction(TextEmbeddingFunction):
                 raise TimeoutError(msg) from None
             except Exception:
                 elapsed = time.perf_counter() - batch_start
-                logger.exception("Embedding batch %d/%d FAILED after %.2fs: model=%s%s",
+                logger.exception(
+                    "Embedding batch %d/%d FAILED after %.2fs: model=%s%s",
                     batch_idx,
                     total_batches,
                     elapsed,
                     self.name,
                     user_suffix,
-                    )
+                )
                 raise
             else:
                 embeddings.extend(emb.embedding for emb in rs.data)
@@ -334,9 +338,13 @@ class Searcher:
             # CLIENT_ID / CLIENT_SECRET / TENANT_ID (the app's OAuth settings)
             # as an Azure service principal. The token is short-lived; this is
             # intended for CI where the vector DB is read remotely.
-            storage_token = DefaultAzureCredential(
-                exclude_interactive_browser_credential=True,
-            ).get_token("https://storage.azure.com/.default").token
+            storage_token = (
+                get_credential()
+                .get_token(
+                    "https://storage.azure.com/.default",
+                )
+                .token
+            )
             connect_kwargs["storage_options"] = {
                 "bearer_token": storage_token,
                 "account_name": account_name,
@@ -352,11 +360,12 @@ class Searcher:
             self.all_document_types_table = self.vector_db.open_table(table_name)
             logger.info("Opened table '%s' successfully", table_name)
         except ValueError as e:
-            logger.exception("Error opening table '%s': %s. Available tables: %s",
+            logger.exception(
+                "Error opening table '%s': %s. Available tables: %s",
                 table_name,
                 e,  # noqa: TRY401
                 self.vector_db.list_tables().tables,
-                )
+            )
             raise
 
         try:
@@ -370,6 +379,9 @@ class Searcher:
             "timestamp"
         ].strftime("%Y-%m-%d")
         self.db_version = self.all_document_types_table.version
+        # Row counts are expensive for remote tables; cache once at startup so
+        # request handlers do not block on a full table scan.
+        self.row_count = self.all_document_types_table.count_rows()
         # Keep rich table for interactive CLI, but also log structured info
         logger.info(
             "Searcher config: uri=%s table=%s version=%s last_updated=%s rows=%d columns=%s",
@@ -377,7 +389,7 @@ class Searcher:
             table_name,
             self.all_document_types_table.version,
             self.last_updated,
-            self.all_document_types_table.count_rows(),
+            self.row_count,
             ", ".join(self.all_document_types_table.schema.names),
         )
         searcher_config = table.Table(title="🔍 Searcher Config", show_header=True)
@@ -392,7 +404,7 @@ class Searcher:
         searcher_config.add_row("Last updated", self.last_updated)
         searcher_config.add_row(
             "Table Size",
-            f"{self.all_document_types_table.count_rows()} rows",
+            f"{self.row_count} rows",
         )
         searcher_config.add_row(
             "Columns",
@@ -401,12 +413,91 @@ class Searcher:
         rich_print(searcher_config)
 
         if "agency" not in self.all_document_types_table.schema.names:
-            logger.exception("agency column not found in table '%s' schema: %s", table_name, self.all_document_types_table.schema.names)  # noqa: LOG004
+            logger.error(
+                "agency column not found in table '%s' schema: %s",
+                table_name,
+                self.all_document_types_table.schema.names,
+            )
             msg = "agency column not found in table"
             raise ValueError(msg)
 
     @staticmethod
-    def __get_where_statement(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917
+    def _in_list(column: str, values: list[str]) -> str | None:
+        """Build an IN clause for a non-empty list of values.
+
+        Args:
+            column: Column name.
+            values: Values to include.
+
+        Returns:
+            str | None: Clause, or None when there are no values.
+        """
+        if not values:
+            return None
+        quoted = ", ".join(_sql_string(value) for value in values)
+        return f"{column} in ({quoted})"
+
+    @staticmethod
+    def _in_or_eq(column: str, values: list[str] | None) -> str | None:
+        """Build an equality or IN clause for optional values.
+
+        Args:
+            column: Column name.
+            values: Optional values.
+
+        Returns:
+            str | None: Clause, or None when there are no values.
+        """
+        if not values:
+            return None
+        if len(values) == 1:
+            return f"{column} = {_sql_string(values[0])}"
+        return Searcher._in_list(column, values)
+
+    @staticmethod
+    def _range_clause(
+        column: str,
+        bounds: tuple[int, int] | list[int] | None,
+    ) -> str | None:
+        """Build an inclusive range clause, treating -1 as unbounded.
+
+        Args:
+            column: Numeric column name.
+            bounds: Optional [start, end] bounds.
+
+        Returns:
+            str | None: Clause, or None when no range is supplied.
+        """
+        if not bounds:
+            return None
+        lower = int(bounds[0])
+        upper = int(bounds[1])
+        if upper == -1:
+            return f"{column} >= {lower}"
+        return f"{column} >= {lower} and {column} <= {upper}"
+
+    @staticmethod
+    def _metadata_filter_clause(metadata_filter: str | None) -> str | None:
+        """Build the metadata_json text filter used by LanceDB.
+
+        Args:
+            metadata_filter: Free text or ``key=value`` filter.
+
+        Returns:
+            str | None: Clause, or None when no filter is supplied.
+        """
+        if not metadata_filter:
+            return None
+        if "=" in metadata_filter:
+            key_path, value = metadata_filter.split("=", 1)
+            key_name = key_path.strip().rsplit(".", 1)[-1]
+            pattern = f'%"{key_name}"%: "{value.strip()}"%'
+        else:
+            pattern = f"%{metadata_filter.strip()}%"
+        return f"metadata_json like {_sql_string(pattern)}"
+
+    @staticmethod
+    def __get_where_statement(  # noqa: PLR0913, PLR0917
         year_range: tuple[int, int],
         document_type: list[str],
         modes: list[str],
@@ -431,83 +522,27 @@ class Searcher:
             fatalities_range: Fatalities count range
             injuries_range: Injuries count range
             metadata_filter: Dot-path or free-text filter on metadata_json column
-                (e.g. \"aircraft.0.type_of_engines=piston\" or \"Helicopter\")
-            report_ids: Filter by specific report IDs (e.g. [\"ATSB_a_2000_648\"])
-            agency_ids: Filter by specific agency IDs (e.g. [\"AO-2000-003\", \"200002648\"])
+                (e.g. "aircraft.0.type_of_engines=piston" or "Helicopter")
+            report_ids: Filter by specific report IDs (e.g. ["ATSB_a_2000_648"])
+            agency_ids: Filter by specific agency IDs (e.g. ["AO-2000-003", "200002648"])
 
         Returns:
             str: Where clause as text.
         """
-        where_statement = []
-        if year_range:
-            where_statement.append(
-                f"year >= {int(year_range[0])} and year <= {int(year_range[1])}",
-            )
-        if document_type:
-            # Single quotes are required: newer LanceDB/DataFusion versions
-            # treat double-quoted values as column identifiers.
-            document_types = ", ".join(_sql_string(dt) for dt in document_type)
-            where_statement.append(f"document_type in ({document_types})")
-        if modes and len(modes) > 1:
-            where_statement.append(f"mode in {tuple(str(mode) for mode in modes)}")
-        elif modes and len(modes) == 1:
-            where_statement.append(f"mode = '{modes[0]!s}'")
-        if agencies and len(agencies) > 1:
-            where_statement.append(f"agency in {tuple(agencies)}")
-        elif agencies and len(agencies) == 1:
-            where_statement.append(f"agency = '{agencies[0]}'")
-        if location:
-            where_statement.append(f"location like '%{location}%'")
-        if occurrence_type and len(occurrence_type) > 1:
-            ot_list = ", ".join(_sql_string(ot) for ot in occurrence_type)
-            where_statement.append(f"occurrence_type in ({ot_list})")
-        elif occurrence_type and len(occurrence_type) == 1:
-            where_statement.append(
-                f"occurrence_type = {_sql_string(occurrence_type[0])}",
-            )
-        if fatalities_range:
-            if int(fatalities_range[1]) == -1:
-                where_statement.append(
-                    f"fatalities >= {int(fatalities_range[0])}",
-                )
-            else:
-                where_statement.append(
-                    f"fatalities >= {int(fatalities_range[0])} and fatalities <= {int(fatalities_range[1])}",
-                )
-        if injuries_range:
-            if int(injuries_range[1]) == -1:
-                where_statement.append(
-                    f"injuries >= {int(injuries_range[0])}",
-                )
-            else:
-                where_statement.append(
-                    f"injuries >= {int(injuries_range[0])} and injuries <= {int(injuries_range[1])}",
-                )
-        if metadata_filter:
-            if "=" in metadata_filter:
-                key_path, value = metadata_filter.split("=", 1)
-                key_name = key_path.strip().rsplit(".", 1)[-1]
-                safe_value = value.strip().replace("'", "''")
-                where_statement.append(
-                    f'metadata_json like \'%"{key_name}"%: "{safe_value}"%\'',
-                )
-            else:
-                safe_value = metadata_filter.strip().replace("'", "''")
-                where_statement.append(
-                    f"metadata_json like '%{safe_value}%'",
-                )
-        if report_ids and len(report_ids) > 1:
-            rid_list = ", ".join(f"'{r}'" for r in report_ids)
-            where_statement.append(f"report_id in ({rid_list})")
-        elif report_ids and len(report_ids) == 1:
-            where_statement.append(f"report_id = '{report_ids[0]}'")
-        if agency_ids and len(agency_ids) > 1:
-            aid_list = ", ".join(f"'{a}'" for a in agency_ids)
-            where_statement.append(f"agency_id in ({aid_list})")
-        elif agency_ids and len(agency_ids) == 1:
-            where_statement.append(f"agency_id = '{agency_ids[0]}'")
-
-        return " AND ".join(where_statement)
+        clauses = [
+            Searcher._range_clause("year", year_range),
+            Searcher._in_list("document_type", document_type),
+            Searcher._in_or_eq("mode", modes),
+            Searcher._in_or_eq("agency", agencies),
+            (f"location like {_sql_string(f'%{location}%')}" if location else None),
+            Searcher._in_or_eq("occurrence_type", occurrence_type),
+            Searcher._range_clause("fatalities", fatalities_range),
+            Searcher._range_clause("injuries", injuries_range),
+            Searcher._metadata_filter_clause(metadata_filter),
+            Searcher._in_or_eq("report_id", report_ids),
+            Searcher._in_or_eq("agency_id", agency_ids),
+        ]
+        return " AND ".join(clause for clause in clauses if clause)
 
     @staticmethod
     def __print_search_query(
@@ -525,7 +560,11 @@ class Searcher:
         """
         # Structured log for production
         query_preview = (
-            final_query if isinstance(final_query, str) else f"vector({query[:80]!r})" if final_query else "None"
+            final_query
+            if isinstance(final_query, str)
+            else f"vector({query[:80]!r})"
+            if final_query
+            else "None"
         )
         logger.debug(
             "Search query: query=%r final_query=%r filters=%r",
@@ -561,6 +600,8 @@ class Searcher:
         limit: int = 150,
         relevance: float = 0,
         username: str | None = None,
+        *,
+        include_plots: bool = True,
     ) -> tuple[pd.DataFrame, dict, list | None]:
         """Run query.
 
@@ -569,6 +610,8 @@ class Searcher:
             limit (int): Maximum number of results to return. Defaults to 150.
             relevance (float): Relevance criteria. Defaults to 0.
             username (str | None): Active user for log correlation.
+            include_plots (bool): Generate Plotly summary figures. Defaults to
+                True; programmatic callers that discard the plots can disable it.
 
         Returns:
             results (DataFrame): Results as a Pandas DataFrame.
@@ -581,10 +624,18 @@ class Searcher:
         """
         token = _current_user.set(username) if username else None
         search_start = time.perf_counter()
-        logger.info("knowledge_search called: user=%s query=%r search_type=%r limit=%d", username or "<none>", params.query, params.search_type, limit)
+        logger.info(
+            "knowledge_search called: user=%s query=%r search_type=%r limit=%d",
+            username or "<none>",
+            params.query,
+            params.search_type,
+            limit,
+        )
         info: dict = {"info_message": ""}
         if "TSB" in params.agencies and "summary" in params.document_type:
-            info["info_message"] += "Summaries are only available for ATSB and TAIC reports, not TSB reports.\n"
+            info["info_message"] += (
+                "Summaries are only available for ATSB and TAIC reports, not TSB reports.\n"
+            )
 
         where_statement = self.__get_where_statement(
             year_range=params.year_range,
@@ -614,40 +665,52 @@ class Searcher:
 
         try:  # noqa: PLW0717
             search = self.all_document_types_table.search(
-                final_query, query_type=params.search_type)
+                final_query,
+                query_type=params.search_type,
+            )
             if params.search_type == "vector":
                 search = search.metric("cosine")
             results = (
                 search.where(where_statement, prefilter=True).limit(limit).to_pandas()
             ).drop(columns=["vector"])
 
+            info["total_results"] = len(results)
             if final_query is not None:
                 if "_distance" in results.columns:
                     results["_distance"] = 1 - results["_distance"]
-                results = results.rename(columns={
-                    "_relevance_score": "relevance", "_score": "relevance", "_distance": "relevance"})
-                results = results.sort_values(by=["relevance"], ascending=False).reset_index(drop=True)
+                results = results.rename(
+                    columns={
+                        "_relevance_score": "relevance",
+                        "_score": "relevance",
+                        "_distance": "relevance",
+                    },
+                )
+                results = results.sort_values(
+                    by=["relevance"],
+                    ascending=False,
+                ).reset_index(drop=True)
                 cols = ["relevance"] + [c for c in results.columns if c != "relevance"]
                 results = results[cols]
                 if relevance > 0:
                     results = results[results["relevance"] >= relevance]
 
-            info["total_results"] = len(results)
             info["relevant_results"] = len(results)
 
             results["mode"] = results["mode"].apply(
-                lambda x: {"0": "aviation", "1": "rail", "2": "maritime"}.get(str(x).strip(), str(x)))
+                lambda x: {"0": "aviation", "1": "rail", "2": "maritime"}.get(
+                    str(x).strip(),
+                    str(x),
+                ),
+            )
 
-            plots = {
-                "document_type": GraphMaker(results).get_document_type_pie_chart(),
-                "mode": GraphMaker(results).get_mode_pie_chart(),
-                "year": GraphMaker(results).get_year_histogram(),
-                "event_type": GraphMaker(results).get_most_common_event_types(),
-                "agency": GraphMaker(results).get_agency_pie_chart(),
-            }
+            plots = _build_plots(results) if include_plots else {}
 
         except Exception:
-            logger.exception("knowledge_search failed user=%s query=%r", username or "<none>", params.query)
+            logger.exception(
+                "knowledge_search failed user=%s query=%r",
+                username or "<none>",
+                params.query,
+            )
             if token:
                 _current_user.reset(token)
             raise
@@ -656,10 +719,19 @@ class Searcher:
         info["search_duration_seconds"] = round(total_elapsed, 2)
         logger.info(
             "knowledge_search results: query=%r total=%d relevant=%d elapsed=%.2fs user=%s",
-            params.query, info["total_results"], info["relevant_results"], total_elapsed, username or "<none>",
+            params.query,
+            info["total_results"],
+            info["relevant_results"],
+            total_elapsed,
+            username or "<none>",
         )
         if total_elapsed > 20:  # noqa: PLR2004
-            logger.warning("Slow knowledge_search: %.2fs user=%s query=%r", total_elapsed, username or "<none>", params.query)
+            logger.warning(
+                "Slow knowledge_search: %.2fs user=%s query=%r",
+                total_elapsed,
+                username or "<none>",
+                params.query,
+            )
 
         if token:
             _current_user.reset(token)
@@ -686,7 +758,11 @@ class Searcher:
             ValueError: If report_text table is not available.
         """
         if self.report_text_table is None:
-            logger.exception("report_text table not available for user=%s query=%r", username or "<none>", params.query)  # noqa: LOG004
+            logger.error(
+                "report_text table not available for user=%s query=%r",
+                username or "<none>",
+                params.query,
+            )
             msg = "report_text table is not available"
             raise ValueError(msg)
 
@@ -721,7 +797,12 @@ class Searcher:
             )
 
             if where_statement:
-                results = search.where(where_statement, prefilter=True).limit(limit).to_pandas()
+                results = (
+                    search
+                    .where(where_statement, prefilter=True)
+                    .limit(limit)
+                    .to_pandas()
+                )
             else:
                 results = search.limit(limit).to_pandas()
         except Exception:
@@ -731,7 +812,7 @@ class Searcher:
                 limit,
                 where_statement,
                 username or "<none>",
-                )
+            )
             raise
 
         if "_score" in results.columns:
@@ -748,13 +829,24 @@ class Searcher:
             username or "<none>",
         )
         if elapsed > 10:  # noqa: PLR2004
-            logger.warning("Slow report_text search: %.2fs query=%r rows=%d user=%s", elapsed, params.query, len(results), username or "<none>")
+            logger.warning(
+                "Slow report_text search: %.2fs query=%r rows=%d user=%s",
+                elapsed,
+                params.query,
+                len(results),
+                username or "<none>",
+            )
 
         info = {"total_results": len(results)}
 
         return results, info
 
-    def read_report(self, report_id: str | None = None, agency_id: str | None = None, username: str | None = None) -> str | None:
+    def read_report(
+        self,
+        report_id: str | None = None,
+        agency_id: str | None = None,
+        username: str | None = None,
+    ) -> str | None:
         r"""Retrieve the full text of a report from the report_text table.
 
         Parameters:
@@ -766,40 +858,58 @@ class Searcher:
             The full document text, or None if not found.
         """  # noqa: DOC501
         if self.report_text_table is None:
-            logger.exception("read_report table not available for user=%s", username or "<none>")  # noqa: LOG004
+            logger.error(
+                "read_report table not available for user=%s",
+                username or "<none>",
+            )
             msg = "report_text table is not available"
             raise ValueError(msg)
 
         if not report_id and not agency_id:
-            logger.warning("read_report missing identifier for user=%s", username or "<none>")
+            logger.warning(
+                "read_report missing identifier for user=%s",
+                username or "<none>",
+            )
             msg = "Either report_id or agency_id must be provided"
             raise ValueError(msg)
 
         if report_id:
-            filter_expr = f"report_id = '{report_id}'"
+            filter_expr = f"report_id = {_sql_string(report_id)}"
             identifier = report_id
         else:
-            filter_expr = f"agency_id = '{agency_id}'"
+            filter_expr = f"agency_id = {_sql_string(agency_id)}"
             identifier = agency_id
 
         try:
             results = (
-                self.report_text_table.search()
-                .where(filter_expr)
-                .limit(1)
-                .to_pandas()
+                self.report_text_table.search().where(filter_expr).limit(1).to_pandas()
             )
         except Exception:
-            logger.error("read_report FAILED for %s=%r user=%s", "report_id" if report_id else "agency_id", identifier, username or "<none>")  # noqa: TRY400
+            logger.exception(
+                "read_report FAILED for %s=%r user=%s",
+                "report_id" if report_id else "agency_id",
+                identifier,
+                username or "<none>",
+            )
             raise
 
         if results.empty:
-            logger.warning("No report found with %r user=%s", identifier, username or "<none>")
+            logger.warning(
+                "No report found with %r user=%s",
+                identifier,
+                username or "<none>",
+            )
             return None
 
         row = results.iloc[0]
         found_id = row.get("report_id", identifier)
-        logger.info("Found report %s with %d characters (requested %r) user=%s", found_id, len(row["document"]), identifier, username or "<none>")
+        logger.info(
+            "Found report %s with %d characters (requested %r) user=%s",
+            found_id,
+            len(row["document"]),
+            identifier,
+            username or "<none>",
+        )
         return row["document"]
 
 
@@ -891,12 +1001,17 @@ class GraphMaker:
 
         top_5_types = type_counts.nlargest(5).reset_index()
 
-        others_count = type_counts[~type_counts.index.isin(top_5_types["occurrence_type"])].sum()
+        others_count = type_counts[
+            ~type_counts.index.isin(top_5_types["occurrence_type"])
+        ].sum()
 
         combined_df = pd.concat(
             [
                 top_5_types,
-                pd.DataFrame([["Others", others_count]], columns=["occurrence_type", "document"]),
+                pd.DataFrame(
+                    [["Others", others_count]],
+                    columns=["occurrence_type", "document"],
+                ),
             ],
             ignore_index=True,
         )
@@ -928,3 +1043,22 @@ class GraphMaker:
         )
 
         return self.add_visual_layout(fig)
+
+
+def _build_plots(results: pd.DataFrame) -> dict[str, go.Figure]:
+    """Build the summary figures shown under a knowledge search.
+
+    Parameters:
+        results: Search result rows.
+
+    Returns:
+        dict[str, go.Figure]: One figure per summary dimension.
+    """
+    maker = GraphMaker(results)
+    return {
+        "document_type": maker.get_document_type_pie_chart(),
+        "mode": maker.get_mode_pie_chart(),
+        "year": maker.get_year_histogram(),
+        "event_type": maker.get_most_common_event_types(),
+        "agency": maker.get_agency_pie_chart(),
+    }

@@ -10,7 +10,7 @@ import pytest
 
 from app import conversation_store, knowledge_search_store
 from backend.conversation import ConversationHistory
-from backend.Searching import SearchParams
+from backend.searching import SearchParams
 
 
 @pytest.mark.skipif(

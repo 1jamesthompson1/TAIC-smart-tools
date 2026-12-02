@@ -11,15 +11,16 @@ import hmac
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from backend import Version
+from backend import version
 
 from . import service as admin_service
 from . import telemetry as trace_queries
-from .telemetry import calculate_cost
+from .telemetry import NZD_PER_USD, calculate_cost
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,8 @@ def mount_admin_api(  # noqa: C901, PLR0915
         """Prevent caching of sensitive admin API responses."""
         response.headers["Cache-Control"] = "no-store, private"
         response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["Referrer-Policy"] = "no-referrer"
 
     router = APIRouter(
@@ -111,7 +114,8 @@ def mount_admin_api(  # noqa: C901, PLR0915
         return {
             "admin": admin,
             "csrf_token": admin_service.csrf_token(request),
-            "app_version": Version.get_display_version(),
+            "app_version": version.get_display_version(),
+            "environment": version.get_deployment_slot(),
             "trace_days": trace_queries.DEFAULT_TRACE_DAYS,
         }
 
@@ -119,40 +123,40 @@ def mount_admin_api(  # noqa: C901, PLR0915
     def overview(
         request: Request,
         *,
-        include_admins: bool = False,
         app_version: str = "",
     ) -> dict[str, Any]:
         """Return dashboard totals and recent records.
 
         Args:
             request: Current request.
-            include_admins: Include admin-owned conversations in the stats.
             app_version: Restrict statistics to one application version.
 
         Returns:
             dict[str, Any]: Dashboard payload.
         """
         _require_admin(request)
-        conversations = admin_service.safe_records(
-            lambda: conversation_store.list_all_conversations(include_deleted=True),
-            label="conversations",
-        )
-        searches = admin_service.safe_records(
-            knowledge_search_store.list_all_search_logs,
-            label="searches",
-        )
-        if not include_admins:
-            excluded = admin_service.admin_stats_names()
-            conversations = [
-                row
-                for row in conversations
-                if str(row.get("username", "")).casefold() not in excluded
-            ]
-            searches = [
-                row
-                for row in searches
-                if str(row.get("username", "")).casefold() not in excluded
-            ]
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            conversations_future = executor.submit(
+                admin_service.safe_records,
+                lambda: conversation_store.list_all_conversations(
+                    include_deleted=True,
+                ),
+                label="conversations",
+            )
+            searches_future = executor.submit(
+                admin_service.safe_records,
+                knowledge_search_store.list_all_search_logs,
+                label="searches",
+            )
+            usage_future = executor.submit(
+                admin_service.load_trace_usage_windows,
+                trace_service,
+                days=30,
+                recent_days=7,
+            )
+            conversations = conversations_future.result()
+            searches = searches_future.result()
+            usage_7d, usage_30d, trace_error = usage_future.result()
 
         versions = admin_service.version_usage(conversations)
         selected_version = app_version.strip()
@@ -168,18 +172,8 @@ def mount_admin_api(  # noqa: C901, PLR0915
                 if str(row.get("app_version") or "unknown") == selected_version
             ]
 
-        usage_7d, trace_error_7d = admin_service.load_trace_usage(
-            trace_service,
-            days=7,
-        )
-        usage_30d, trace_error_30d = admin_service.load_trace_usage(
-            trace_service,
-            days=30,
-        )
         allowed_ids = {str(row.get("id", "")) for row in conversations}
-        usage_7d = {
-            key: value for key, value in usage_7d.items() if key in allowed_ids
-        }
+        usage_7d = {key: value for key, value in usage_7d.items() if key in allowed_ids}
         usage_30d = {
             key: value for key, value in usage_30d.items() if key in allowed_ids
         }
@@ -192,10 +186,11 @@ def mount_admin_api(  # noqa: C901, PLR0915
                 usage_7d=usage_7d,
                 usage_30d=usage_30d,
             ),
-            "trace_error": trace_error_7d or trace_error_30d,
+            "trace_error": trace_error,
             "recent_conversations": recent,
             "versions": versions,
             "selected_version": selected_version,
+            "nzd_per_usd": NZD_PER_USD,
         }
 
     @router.get("/conversations")
@@ -228,10 +223,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             page,
             admin_service.CONVERSATIONS_PER_PAGE,
         )
-        usage_map, trace_error = admin_service.load_trace_usage(
-            trace_service,
-            [str(row.get("id", "")) for row in page_rows],
-        )
+        usage_map, trace_error = admin_service.load_trace_usage(trace_service)
         admin_service.apply_trace_usage(page_rows, usage_map)
         return {
             "rows": page_rows,
@@ -239,6 +231,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             "page": current_page,
             "pages": pages,
             "trace_error": trace_error,
+            "nzd_per_usd": NZD_PER_USD,
         }
 
     @router.get("/conversations/{username}/{conversation_id}")
@@ -287,14 +280,24 @@ def mount_admin_api(  # noqa: C901, PLR0915
                     trace.get("reasoning_output_tokens") or 0,
                 ),
             }
-            trace_cost = calculate_cost(trace_usage)
-            trace["total_tokens"] = trace_cost["total_tokens"]
-            trace["cost_usd"] = (
-                trace_cost["total_cost_usd"] if trace_cost["available"] else None
+            trace["total_tokens"] = (
+                trace_usage["input_tokens"] + trace_usage["output_tokens"]
             )
+            if trace.get("cost_usd") is None:
+                trace_cost = calculate_cost(trace_usage)
+                trace["cost_usd"] = (
+                    trace_cost["total_cost_usd"] if trace_cost["available"] else None
+                )
 
         usage = admin_service.usage_totals(trace_rows)
         cost = calculate_cost(usage)
+        if usage["cost_usd"]:
+            cost["available"] = True
+            cost["total_cost_usd"] = round(float(usage["cost_usd"]), 8)
+            cost["total_cost_nzd"] = round(
+                float(usage["cost_usd"]) * NZD_PER_USD,
+                8,
+            )
         conversation["created_at_nzt"] = admin_service.format_nzt(
             conversation.get("created_at"),
         )
@@ -318,6 +321,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
                 conversation_id,
             ),
             "raw_message_count": raw_count,
+            "nzd_per_usd": NZD_PER_USD,
         }
 
     @router.get("/conversations/{username}/{conversation_id}/raw")

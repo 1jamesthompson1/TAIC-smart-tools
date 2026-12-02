@@ -1,8 +1,8 @@
 # Assistant Tools
 
-The AssistantTools module defines tools that the AI assistant can use.
+The assistant_tools module defines tools that the AI assistant can use.
 
-::: backend.AssistantTools
+::: backend.assistant_tools
     options:
       show_root_heading: true
       show_source: true

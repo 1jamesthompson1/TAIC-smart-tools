@@ -6,6 +6,8 @@ function signature (``Annotated`` fields) and docstring. Per-turn dependencies
 in a ``ContextVar``, so concurrent user requests do not share state.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import re
@@ -15,15 +17,25 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-import pandas as pd
-from pydantic import BaseModel, Field
+from opentelemetry import context as otel_context
+from opentelemetry import trace as otel_trace
+from opentelemetry.trace import Status, StatusCode
+from pydantic import BaseModel, Field, field_validator
 
 from .result_analysis import AnalysisError, ResultAnalysis
-from .Searching import Searcher, SearchParams
+from .searching import Searcher, SearchParams
+from .usage import TokenUsage
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+_DELEGATE_AGENT_ID = "taic-delegated-analyst"
+_DELEGATE_AGENT_NAME = "TAIC delegated analyst"
+_TRACE_PREVIEW_CHARS = 2_000
 
 
 @dataclass(frozen=True)
@@ -32,6 +44,7 @@ class ToolRuntime:
 
     searcher: Searcher
     username: str | None = None
+    conversation_id: str | None = None
     analysis_client: Any | None = None
     analysis_model: str | None = None
     delegate_system_prompt: str | None = None
@@ -100,54 +113,35 @@ def current_username() -> str | None:
     return runtime.username if runtime is not None else None
 
 
-def _normalise_search_args(search_args: dict[str, Any]) -> dict[str, Any]:
-    """Normalise shared search arguments.
-
-    Args:
-        search_args: Raw search parameters.
-
-    Returns:
-        dict[str, Any]: Parameters with a sensible search_type default.
-    """
-    args = dict(search_args)
-    query = args.get("query") or ""
-    args["query"] = query
-    if not query:
-        args["search_type"] = None
-    elif args.get("search_type") not in {"fts", "vector"}:
-        args["search_type"] = "fts"
-    return args
-
-
 def _execute_search(
-    search_args: dict[str, Any],
+    query: SearchQuery,
     *,
-    limit: int,
     username: str | None,
 ) -> tuple[SearchParams, pd.DataFrame, dict]:
-    """Run a knowledge search using shared argument normalisation.
+    """Run a knowledge search using the shared query model.
 
     Args:
-        search_args: Raw search parameters.
-        limit: Maximum number of rows.
+        query: Validated search parameters.
         username: User for log correlation.
 
     Returns:
         tuple: Parsed SearchParams, result DataFrame, and info dict.
     """
-    params = SearchParams(**_normalise_search_args(search_args))
+    params = query.to_search_params()
     results, info, _plots = current_runtime().searcher.knowledge_search(
         params,
-        limit=limit,
+        limit=query.limit,
         username=username,
+        include_plots=False,
     )
     return params, results, info
 
 
-class SearchInput(BaseModel):
-    """Structured search parameters used by the analysis tool."""
+class SearchQuery(BaseModel):
+    """Structured search parameters shared by both search tools."""
 
     query: str = Field(
+        default="",
         description="Search query. Empty string returns all results matching other filters.",
     )
     year_range: list[int] = Field(
@@ -167,12 +161,12 @@ class SearchInput(BaseModel):
         description="Optional. fts for keyword matches, vector for semantic similarity. Omit for filter-only searches.",
     )
     limit: int = Field(
-        default=500,
-        description="Maximum search rows to retrieve. Default 500, maximum 5000.",
+        default=150,
+        description="Maximum search rows to retrieve. Default 150, maximum 5000.",
     )
-    exclude_document: bool = Field(
-        default=False,
-        description="Drop the document column before analysis. Default false.",
+    exclude_document: bool | None = Field(
+        default=None,
+        description="Drop the document column. Omit for the broad-search default.",
     )
     report_ids: list[str] | None = Field(
         default=None,
@@ -203,6 +197,100 @@ class SearchInput(BaseModel):
         description="Filter metadata_json. 'key=value' targets a field; plain text searches the whole JSON.",
     )
 
+    @field_validator("limit")
+    @classmethod
+    def _validate_limit(cls, value: int) -> int:
+        """Clamp the result limit to a safe range.
+
+        Args:
+            value: Requested limit.
+
+        Returns:
+            int: Limit between 1 and 5000.
+        """
+        return max(1, min(int(value), 5000))
+
+    @field_validator("year_range", "fatalities_range", "injuries_range")
+    @classmethod
+    def _validate_range(cls, value: list[int] | None) -> list[int] | None:
+        """Require two-element ranges.
+
+        Args:
+            value: Requested range.
+
+        Returns:
+            list[int] | None: Validated range.
+
+        Raises:
+            ValueError: If the range does not contain exactly two values.
+        """
+        if value is not None and len(value) != 2:  # noqa: PLR2004
+            msg = "Ranges must contain exactly two values: [start, end]"
+            raise ValueError(msg)
+        return value
+
+    def resolved_exclude_document(self, *, broad_default: bool = True) -> bool:
+        """Return whether document text should be omitted from results.
+
+        Args:
+            broad_default: Apply the broad-search default when the field is
+                omitted. The search tool enables this; embedded analysis does
+                not, because it needs document text for filtering.
+
+        Returns:
+            bool: Explicit value, or the applicable default.
+        """
+        if self.exclude_document is not None:
+            return bool(self.exclude_document)
+        if not broad_default:
+            return False
+        query = self.query.strip()
+        return not query or self.limit >= 200  # noqa: PLR2004
+
+    def to_search_params(self) -> SearchParams:
+        """Build the LanceDB search parameters for this query.
+
+        Returns:
+            SearchParams: Normalised search parameters.
+        """
+        query = self.query.strip()
+        search_type: Literal["fts", "vector"] | None = None
+        if query:
+            search_type = self.search_type or "fts"
+        return SearchParams(
+            query=query,
+            search_type=search_type,
+            year_range=tuple(self.year_range),
+            document_type=self.document_type,
+            modes=self.modes,
+            agencies=self.agencies,
+            location=self.location,
+            occurrence_type=self.occurrence_type or [],
+            fatalities_range=(
+                tuple(self.fatalities_range) if self.fatalities_range else None
+            ),
+            injuries_range=(
+                tuple(self.injuries_range) if self.injuries_range else None
+            ),
+            metadata_filter=self.metadata_filter,
+            report_ids=self.report_ids or [],
+            agency_ids=self.agency_ids or [],
+        )
+
+
+def _coerce_search_query(value: SearchQuery | dict[str, Any]) -> SearchQuery:
+    """Return a SearchQuery from a model object or a mapping.
+
+    Args:
+        value: Search query model or mapping.
+
+    Returns:
+        SearchQuery: Validated query.
+    """
+    if isinstance(value, SearchQuery):
+        return value
+    return SearchQuery.model_validate(value)
+
 
 class ToolCallInput(BaseModel):
     """One delegated tool call."""
@@ -215,81 +303,13 @@ class ToolCallInput(BaseModel):
     )
 
 
-def search(  # noqa: PLR0913, PLR0917
-    query: Annotated[
-        str,
+def search(
+    request: Annotated[
+        SearchQuery,
         Field(
-            description="Search query. Empty string returns all results matching other filters.",
+            description="Search parameters. Empty query returns all results matching the other filters.",
         ),
     ],
-    year_range: Annotated[
-        list[int],
-        Field(
-            description="Year range [start, end]. Valid range 2000-current year.",
-        ),
-    ],
-    document_type: Annotated[
-        list[str],
-        Field(
-            description="Filter by document type: safety_issue, recommendation, section, or summary.",
-        ),
-    ],
-    modes: Annotated[
-        list[str],
-        Field(description="Filter by mode: 0=aviation, 1=rail, 2=marine."),
-    ],
-    agencies: Annotated[
-        list[str],
-        Field(description="Filter by agency: TAIC, ATSB, or TSB."),
-    ],
-    search_type: Annotated[
-        Literal["fts", "vector"] | None,
-        Field(
-            description="Optional. fts for keyword matches, vector for semantic similarity. Omit for filter-only searches.",
-        ),
-    ] = None,
-    limit: Annotated[
-        int,
-        Field(
-            description="Maximum results to return. Default 150; 500+ for exhaustive retrieval.",
-        ),
-    ] = 150,
-    exclude_document: Annotated[
-        bool | None,
-        Field(
-            description="Exclude the document text column. Defaults to true for broad searches.",
-        ),
-    ] = None,
-    report_ids: Annotated[
-        list[str] | None,
-        Field(description="Filter by report IDs."),
-    ] = None,
-    agency_ids: Annotated[
-        list[str] | None,
-        Field(description="Filter by agency IDs."),
-    ] = None,
-    location: Annotated[
-        str | None,
-        Field(description="Filter by location text."),
-    ] = None,
-    occurrence_type: Annotated[
-        list[str] | None,
-        Field(description="Filter by occurrence type."),
-    ] = None,
-    fatalities_range: Annotated[
-        list[int] | None,
-        Field(description="Filter by fatalities range. Use -1 for no upper bound."),
-    ] = None,
-    injuries_range: Annotated[
-        list[int] | None,
-        Field(description="Filter by injuries range. Use -1 for no upper bound."),
-    ] = None,
-    metadata_filter: Annotated[
-        str | None,
-        Field(
-            description="Filter metadata_json. 'key=value' targets a field; plain text searches the JSON.",
-        ),
-    ] = None,
 ) -> str:
     """Search the all_document_types table (~145k rows) containing safety issues, recommendations, report sections, and summaries from TAIC, ATSB, and TSB.
 
@@ -314,65 +334,35 @@ def search(  # noqa: PLR0913, PLR0917
 
     Examples:
     # Filter-only: find all helicopter safety issues since 2020
-    search(query="", year_range=[2020, 2026], document_type=["safety_issue"], modes=["0"], agencies=["TAIC", "ATSB", "TSB"], metadata_filter="aircraft_type=Helicopter")
+    search(request={"query": "", "year_range": [2020, 2026], "document_type": ["safety_issue"], "modes": ["0"], "agencies": ["TAIC", "ATSB", "TSB"], "metadata_filter": "aircraft_type=Helicopter"})
 
     # Filter-only: find all rail accidents since 2010
-    search(query="", year_range=[2010, 2023], document_type=["summary", "section"], modes=["1"], agencies=["TAIC", "ATSB"])
+    search(request={"query": "", "year_range": [2010, 2023], "document_type": ["summary", "section"], "modes": ["1"], "agencies": ["TAIC", "ATSB"]})
 
-    # Filter-only: rail accidents with fatalities
-    search(query="", year_range=[2000, 2026], document_type=["summary", "section", "safety_issue"], modes=["1"], agencies=["TAIC", "ATSB", "TSB"], fatalities_range=[1, 100])
+    # Semantic search: find similar safety issues or recommendations
+    search(request={"query": "operate its ships against international and domestic requirements", "search_type": "vector", "year_range": [2010, 2023], "document_type": ["safety_issue", "recommendation"], "modes": ["0"], "agencies": ["TAIC"]})
 
-    # Filter-only: all accidents with 5+ fatalities (no upper bound)
-    search(query="", year_range=[2000, 2026], document_type=["summary", "section", "safety_issue"], modes=["0", "1", "2"], agencies=["TAIC", "ATSB", "TSB"], fatalities_range=[5, -1])
-
-    # Semantic search: Trying to find recommendations or safety issues that are simliar.
-    search(query="operate its ships against international and domestic requirements", search_type="vector", year_range=[2010, 2023], document_type=["safety_issue", "recommendation"], modes=["0"], agencies=["TAIC"])
-
-    # Filter with text — find helicopter accidents mentioning engine failure
-    search(query="engine failure", search_type="fts", year_range=[2020, 2026], document_type=["summary", "section"], modes=["0"], agencies=["TAIC", "ATSB", "TSB"], metadata_filter="aircraft_type=Helicopter")
+    # Filter with text: find helicopter accidents mentioning engine failure
+    search(request={"query": "engine failure", "search_type": "fts", "year_range": [2020, 2026], "document_type": ["summary", "section"], "modes": ["0"], "agencies": ["TAIC", "ATSB", "TSB"], "metadata_filter": "aircraft_type=Helicopter"})
 
     # Filter-only by metadata: find piston-engine aircraft accidents
-    search(query="", year_range=[2000, 2023], document_type=["safety_issue", "section"], modes=["0"], agencies=["TAIC", "ATSB"], metadata_filter="type_of_engines=piston")
+    search(request={"query": "", "year_range": [2000, 2023], "document_type": ["safety_issue", "section"], "modes": ["0"], "agencies": ["TAIC", "ATSB"], "metadata_filter": "type_of_engines=piston"})
 
     # Filter-only metadata lookup without document text (low overhead, returns more rows)
-    search(query="", year_range=[2000, 2026], document_type=["safety_issue", "recommendation"], modes=["0", "1", "2"], agencies=["TAIC", "ATSB", "TSB"], exclude_document=true, limit=500)
+    search(request={"query": "", "year_range": [2000, 2026], "document_type": ["safety_issue", "recommendation"], "modes": ["0", "1", "2"], "agencies": ["TAIC", "ATSB", "TSB"], "exclude_document": True, "limit": 500})
 
     Returns:
         str: Markdown/HTML search results with report IDs, metadata, and
         optionally document text.
     """
-    query = str(query or "").strip()
-    if exclude_document is None:
-        # Broad searches default to metadata-only output to avoid flooding context.
-        try:
-            broad_limit = float(limit) >= 200  # noqa: PLR2004
-        except (TypeError, ValueError):
-            broad_limit = False
-        exclude_document = not query or broad_limit
-    exclude_document = bool(exclude_document)
+    search_query = _coerce_search_query(request)
+    exclude_document = search_query.resolved_exclude_document()
     username = current_username()
-
-    search_args = {
-        "query": query,
-        "year_range": year_range,
-        "document_type": document_type,
-        "modes": modes,
-        "agencies": agencies,
-        "search_type": search_type,
-        "report_ids": report_ids,
-        "agency_ids": agency_ids,
-        "location": location,
-        "occurrence_type": occurrence_type,
-        "fatalities_range": fatalities_range,
-        "injuries_range": injuries_range,
-        "metadata_filter": metadata_filter,
-    }
 
     tool_start = time.perf_counter()
     try:
         _search_params, results, info = _execute_search(
-            search_args,
-            limit=limit,
+            search_query,
             username=username,
         )
     except Exception as e:
@@ -380,16 +370,20 @@ def search(  # noqa: PLR0913, PLR0917
         logger.exception(
             "search failed user=%s query=%r",
             username or "<none>",
-            query,
+            search_query.query,
         )
         if isinstance(e, TimeoutError):
             return (
-                f"Search timed out after {elapsed:.1f}s (query={query!r}). "
+                f"Search timed out after {elapsed:.1f}s "
+                f"(query={search_query.query!r}). "
                 f"Vector embedding via Azure AI likely hung. Error: {e}"
             )
         return f"Search failed after {elapsed:.1f}s: {e}"
 
-    summary = f"**Search results:** {info.get('relevant_results', len(results))} relevant out of {len(results)} total"
+    summary = (
+        f"**Search results:** {info.get('relevant_results', len(results))} "
+        f"relevant out of {len(results)} total"
+    )
     if info.get("info_message"):
         summary += f"\n_{info['info_message']}_"
     if exclude_document:
@@ -399,25 +393,16 @@ def search(  # noqa: PLR0913, PLR0917
             "to analyse many documents._"
         )
 
-    if "agency_id" in results.columns and "url" in results.columns:
-        results["agency_id"] = results.apply(
-            lambda row: (
-                f"<a href='{row['url']}'>{row['agency_id']}</a>"
-                if not pd.isna(row["url"])
-                else row["agency_id"]
-            ),
-            axis=1,
-        )
+    if "url" in results.columns:
+        results = results.rename(columns={"url": "report_url"})
 
     results = results.drop(
-        columns=[
-            c for c in ["url", "year", "agency", "report_id"] if c in results.columns
-        ],
+        columns=[c for c in ["year", "agency", "report_id"] if c in results.columns],
     )
     if exclude_document and "document" in results.columns:
         results = results.drop(columns=["document"])
 
-    md = results.to_html(index=False, escape=False)
+    md = results.to_html(index=False)
     return f"{summary}\n\n{md}"
 
 
@@ -457,9 +442,9 @@ def documentation(
 
 def analyze_results(  # noqa: PLR0911, PLR0913, PLR0917
     search: Annotated[
-        SearchInput,
+        SearchQuery,
         Field(
-            description="Search parameters. Same fields as the search tool. The search runs inside this call.",
+            description="Search parameters. Same model as the search tool request. The search runs inside this call.",
         ),
     ],
     fn: Annotated[
@@ -545,27 +530,17 @@ def analyze_results(  # noqa: PLR0911, PLR0913, PLR0917
         str: JSON-encoded statistics result or an error message.
     """
     username = current_username()
-    if not isinstance(search, (SearchInput, dict)):
+    if not isinstance(search, (SearchQuery, dict)):
         return (
             "A `search` object is required. Pass the same search parameters "
             "you would use with the search tool."
         )
-    search_payload = (
-        search.model_dump(exclude_none=True)
-        if isinstance(search, SearchInput)
-        else dict(search)
-    )
+    try:
+        search_query = _coerce_search_query(search)
+    except Exception as exc:  # noqa: BLE001
+        return f"Invalid search parameters: {exc}"
 
-    search_args = dict(search_payload)
-    search_limit = search_args.pop("limit", 500)
-    exclude_document = bool(search_args.pop("exclude_document", False))
-    if (
-        isinstance(search_limit, bool)
-        or not isinstance(search_limit, int)
-        or search_limit < 1
-    ):
-        return "`search.limit` must be a positive integer."
-    search_limit = min(search_limit, 5000)
+    exclude_document = search_query.resolved_exclude_document(broad_default=False)
 
     params: dict[str, Any] = {"fn": fn}
     optional = {
@@ -582,15 +557,14 @@ def analyze_results(  # noqa: PLR0911, PLR0913, PLR0917
 
     try:
         search_params, results, info = _execute_search(
-            search_args,
-            limit=search_limit,
+            search_query,
             username=username,
         )
     except Exception as exc:
         logger.exception(
             "analyze_results search failed: user=%s search=%r",
             username or "<none>",
-            search_args,
+            search_query.model_dump(),
         )
         return f"Search failed: {type(exc).__name__}: {exc}"
 
@@ -605,7 +579,7 @@ def analyze_results(  # noqa: PLR0911, PLR0913, PLR0917
         "analyze_results: user=%s fn=%r search=%r params=%r",
         username or "<none>",
         fn,
-        search_args,
+        search_query.model_dump(),
         params,
     )
     try:
@@ -745,6 +719,7 @@ def search_report_text(  # noqa: PLR0913, PLR0917
         str: Matching report rows and metadata.
     """
     username = current_username()
+    limit = max(1, min(int(limit), 5000))
     logger.info(
         "search_report_text started: user=%s query=%r",
         username or "<none>",
@@ -948,7 +923,7 @@ def read_skill(
 
     Call with a skill name (e.g. 'finding-previous-occurrences') to get the complete instructions.
 
-    You are niot required to follow the skill guidance yet if it seems relevant to your current task or user question follow the provided instructions.
+    You are not required to follow the skill guidance yet if it seems relevant to your current task or user question follow the provided instructions.
 
     Returns:
         str: Skill guidance or a not-found message.
@@ -956,29 +931,275 @@ def read_skill(
     return SkillReader().read(skill_name)
 
 
-def _tool_by_name(tool_name: str) -> Any | None:  # noqa: PLR0911
+def _preview(value: Any, limit: int = _TRACE_PREVIEW_CHARS) -> str:
+    """Return a bounded text preview for a trace attribute.
+
+    Args:
+        value: Value to stringify.
+        limit: Maximum number of characters to keep.
+
+    Returns:
+        str: Preview text, with a truncation marker when needed.
+    """
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}… ({len(text)} chars)"
+
+
+def _record_usage(span: Any, usage: Any) -> dict[str, int]:
+    """Attach GenAI token usage to a span.
+
+    Args:
+        span: Span to update.
+        usage: Response usage object or mapping.
+
+    Returns:
+        dict[str, int]: Attributes that were recorded.
+    """
+    attributes = TokenUsage.from_openai_usage(usage).to_otel_attributes()
+    for key, value in attributes.items():
+        span.set_attribute(key, value)
+    return attributes
+
+
+def _normalise_delegated_args(
+    tool_name: str,
+    tool_args: dict[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    """Normalise arguments for a nested tool call.
+
+    Args:
+        tool_name: Tool being invoked.
+        tool_args: Arguments supplied by the delegated caller.
+
+    Returns:
+        tuple: Effective arguments and an optional validation error.
+    """
+    if tool_name != "search":
+        return tool_args, None
+
+    request_payload = tool_args.get("request")
+    if request_payload is None:
+        request_payload = {
+            key: value for key, value in tool_args.items() if key != "request"
+        }
+    if not isinstance(request_payload, dict):
+        return tool_args, "search.request must be an object of search parameters"
+    if "exclude_document" not in request_payload:
+        # Delegation exists to analyse the result text, so include it unless
+        # the caller explicitly asked for metadata only.
+        request_payload["exclude_document"] = False
+    return {"request": request_payload}, None
+
+
+def _run_delegated_tool(
+    index: int,
+    tool_call: dict[str, Any],
+    runtime: ToolRuntime,
+    tracer: Any,
+    parent_context: Any,
+) -> tuple[int, str, dict[str, Any], Any, bool]:
+    """Execute one nested tool call inside a delegated analysis span.
+
+    Args:
+        index: Position in the original tool-call list.
+        tool_call: Name and arguments to execute.
+        runtime: Tool runtime copied into the worker thread.
+        tracer: OpenTelemetry tracer for nested spans.
+        parent_context: Context of the delegated analysis span.
+
+    Returns:
+        tuple: Index, tool name, effective arguments, output, and failure flag.
+    """
+    tool_name = str(tool_call.get("name", ""))
+    tool_args = dict(tool_call.get("arguments", {}))
+    tool = _tool_by_name(tool_name)
+    context_token = otel_context.attach(parent_context)
+    failed = False
+    output: Any = ""
+
+    try:
+        with tracer.start_as_current_span(
+            f"execute_tool {tool_name or 'unknown'}",
+        ) as span:
+            span.set_attribute("gen_ai.operation.name", "execute_tool")
+            span.set_attribute("gen_ai.tool.name", tool_name or "unknown")
+            span.set_attribute("gen_ai.tool.type", "function")
+            span.set_attribute("taic.delegate.tool", value=True)
+            span.set_attribute("taic.delegate.tool.index", index)
+
+            runtime_token = set_tool_runtime(runtime)
+            started = time.perf_counter()
+            try:
+                tool_args, argument_error = _normalise_delegated_args(
+                    tool_name,
+                    tool_args,
+                )
+                if not tool:
+                    output = f"Error: Unknown tool '{tool_name}'"
+                    failed = True
+                    span.set_status(Status(StatusCode.ERROR, output))
+                elif argument_error:
+                    output = f"Error: {argument_error}"
+                    failed = True
+                    span.set_status(Status(StatusCode.ERROR, output))
+                else:
+                    try:
+                        output = tool(**tool_args)
+                    except Exception as e:  # noqa: BLE001
+                        output = f"Error executing {tool_name}: {e}"
+                        failed = True
+                        span.record_exception(e)
+                        span.set_status(Status(StatusCode.ERROR, str(e)))
+            finally:
+                reset_tool_runtime(runtime_token)
+                span.set_attribute(
+                    "taic.delegate.tool.duration_ms",
+                    round((time.perf_counter() - started) * 1000, 2),
+                )
+                span.set_attribute(
+                    "taic.delegate.tool.arguments",
+                    _preview(json.dumps(tool_args, default=str)),
+                )
+                span.set_attribute(
+                    "taic.delegate.tool.output.chars",
+                    len(str(output or "")),
+                )
+                span.set_attribute(
+                    "taic.delegate.tool.output.preview",
+                    _preview(output),
+                )
+                span.set_attribute(
+                    "taic.delegate.tool.status",
+                    "error" if failed else "ok",
+                )
+
+            return index, tool_name, tool_args, output, failed
+    finally:
+        otel_context.detach(context_token)
+
+
+def _run_delegated_chat(
+    runtime: ToolRuntime,
+    tracer: Any,
+    system_prompt: str,
+    input_text: str,
+) -> tuple[Any, dict[str, int]]:
+    """Call the delegated analysis model and record its chat span.
+
+    Args:
+        runtime: Tool runtime with the analysis client and model.
+        tracer: OpenTelemetry tracer for the chat span.
+        system_prompt: Instructions for the delegated analyst.
+        input_text: Combined tool results and analysis instruction.
+
+    Returns:
+        tuple: Provider response and recorded usage attributes.
+    """
+    with tracer.start_as_current_span(
+        f"chat {runtime.analysis_model}",
+    ) as span:
+        span.set_attribute("gen_ai.operation.name", "chat")
+        span.set_attribute("gen_ai.provider.name", "openai")
+        span.set_attribute("gen_ai.request.model", runtime.analysis_model)
+        span.set_attribute("gen_ai.agent.name", _DELEGATE_AGENT_NAME)
+        span.set_attribute("gen_ai.agent.id", _DELEGATE_AGENT_ID)
+        if runtime.conversation_id:
+            span.set_attribute("gen_ai.conversation.id", runtime.conversation_id)
+        span.set_attribute("taic.delegate_analysis", value=True)
+        span.set_attribute("taic.delegate.input.chars", len(input_text))
+        span.set_attribute(
+            "taic.delegate.system_prompt.chars",
+            len(system_prompt),
+        )
+
+        started = time.perf_counter()
+        try:
+            response = runtime.analysis_client.responses.create(
+                model=runtime.analysis_model,
+                instructions=system_prompt,
+                input=input_text,
+                store=False,
+            )
+        finally:
+            span.set_attribute(
+                "taic.delegate.chat.duration_ms",
+                round((time.perf_counter() - started) * 1000, 2),
+            )
+
+        response_model = getattr(response, "model", None)
+        if isinstance(response_model, str) and response_model:
+            span.set_attribute("gen_ai.response.model", response_model)
+        response_id = getattr(response, "id", None)
+        if isinstance(response_id, str) and response_id:
+            span.set_attribute("gen_ai.response.id", response_id)
+        response_status = getattr(response, "status", None)
+        if isinstance(response_status, str) and response_status:
+            span.set_attribute("taic.delegate.response.status", response_status)
+
+        usage_attributes = _record_usage(
+            span,
+            getattr(response, "usage", None),
+        )
+        output = getattr(response, "output_text", "") or ""
+        span.set_attribute("taic.delegate.output.chars", len(output))
+        span.set_attribute("taic.delegate.output.preview", _preview(output))
+
+    return response, usage_attributes
+
+
+def _run_delegated_tools(
+    calls: list[dict[str, Any]],
+    runtime: ToolRuntime,
+    tracer: Any,
+) -> tuple[list[str], list[str]]:
+    """Run nested tool calls concurrently inside the delegated analysis span.
+
+    Args:
+        calls: Normalised tool calls.
+        runtime: Tool runtime copied into worker threads.
+        tracer: OpenTelemetry tracer for nested spans.
+
+    Returns:
+        tuple: Combined result blocks and names of failed tools.
+    """
+    results: list[str] = [""] * len(calls)
+    failed_tools: list[str] = []
+    parent_context = otel_context.get_current()
+    with ThreadPoolExecutor(max_workers=len(calls)) as executor:
+        futures = [
+            executor.submit(
+                _run_delegated_tool,
+                i,
+                call,
+                runtime,
+                tracer,
+                parent_context,
+            )
+            for i, call in enumerate(calls)
+        ]
+        for future in as_completed(futures):
+            i, tool_name, tool_args, output, failed = future.result()
+            if failed:
+                failed_tools.append(tool_name)
+            results[i] = (
+                f"## Tool: {tool_name}\n"
+                f"Arguments: {json.dumps(tool_args, default=str)}\n\n"
+                f"Output:\n{output}"
+            )
+    return results, failed_tools
+
+
+def _tool_by_name(tool_name: str) -> Any | None:
     """Resolve a delegated tool name to its plain function.
 
     Returns:
-        The tool function, or None when the name is unknown.
+        The tool function, or None when the name is unknown or not delegatable.
     """
-    match tool_name:
-        case "search":
-            return search
-        case "search_report_text":
-            return search_report_text
-        case "read_report":
-            return read_report
-        case "analyze_results":
-            return analyze_results
-        case "read_skill":
-            return read_skill
-        case "documentation":
-            return documentation
-        case "delegate_analysis":
-            return delegate_analysis
-        case _:
-            return None
+    if tool_name not in DELEGATABLE_TOOL_NAMES:
+        return None
+    return TOOL_BY_NAME.get(tool_name)
 
 
 def delegate_analysis(
@@ -1025,50 +1246,85 @@ def delegate_analysis(
         call.model_dump() if isinstance(call, ToolCallInput) else call
         for call in tool_calls
     ]
-    results = [None] * len(calls)
+    tool_names = [str(call.get("name", "unknown")) for call in calls]
+    tracer = otel_trace.get_tracer("taic.assistant.delegated")
+    started = time.perf_counter()
 
-    def run_tool(i, tc):
-        tool_name = tc.get("name", "")
-        tool_args = dict(tc.get("arguments", {}))
-        tool = _tool_by_name(tool_name)
-        runtime_token = set_tool_runtime(runtime)
-        try:
-            if not tool:
-                output = f"Error: Unknown tool '{tool_name}'"
-            else:
-                if tool_name == "search" and "exclude_document" not in tool_args:
-                    # Delegation exists to analyse the result text, so include it
-                    # unless the caller explicitly asked for metadata only.
-                    tool_args["exclude_document"] = False
-                try:
-                    output = tool(**tool_args)
-                except Exception as e:  # noqa: BLE001
-                    output = f"Error executing {tool_name}: {e}"
-        finally:
-            reset_tool_runtime(runtime_token)
-        return i, tool_name, tool_args, output
+    with tracer.start_as_current_span(
+        f"invoke_agent {_DELEGATE_AGENT_NAME}",
+    ) as span:
+        span.set_attribute("gen_ai.operation.name", "invoke_agent")
+        span.set_attribute("gen_ai.agent.name", _DELEGATE_AGENT_NAME)
+        span.set_attribute("gen_ai.agent.id", _DELEGATE_AGENT_ID)
+        span.set_attribute("gen_ai.provider.name", "openai")
+        span.set_attribute("gen_ai.request.model", runtime.analysis_model)
+        if runtime.conversation_id:
+            span.set_attribute("gen_ai.conversation.id", runtime.conversation_id)
+        span.set_attribute("taic.delegate_analysis", value=True)
+        span.set_attribute("taic.delegate.tool.count", len(calls))
+        span.set_attribute("taic.delegate.tool.names", json.dumps(tool_names))
+        span.set_attribute("taic.delegate.instruction.chars", len(instruction))
+        span.set_attribute("taic.delegate.instruction", _preview(instruction))
 
-    with ThreadPoolExecutor(max_workers=len(calls)) as executor:
-        futures = [executor.submit(run_tool, i, tc) for i, tc in enumerate(calls)]
-        for future in as_completed(futures):
-            i, tool_name, tool_args, output = future.result()
-            results[i] = (
-                f"## Tool: {tool_name}\nArguments: {json.dumps(tool_args, default=str)}\n\nOutput:\n{output}"
+        results, failed_tools = _run_delegated_tools(calls, runtime, tracer)
+        combined_data = "\n\n---\n\n".join(results)
+        input_text = (
+            f"## Tool Results\n\n{combined_data}\n\n## Instructions\n\n{instruction}"
+        )
+        span.set_attribute("taic.delegate.input.chars", len(input_text))
+
+        system_prompt = runtime.delegate_system_prompt or ""
+        response, usage_attributes = _run_delegated_chat(
+            runtime,
+            tracer,
+            system_prompt,
+            input_text,
+        )
+        for key, value in usage_attributes.items():
+            span.set_attribute(key, value)
+
+        result = response.output_text or ""
+        span.set_attribute("taic.delegate.output.chars", len(result))
+        span.set_attribute("taic.delegate.output.preview", _preview(result))
+        if not failed_tools:
+            delegate_status = "ok"
+        elif len(failed_tools) == len(calls):
+            delegate_status = "error"
+        else:
+            delegate_status = "partial"
+        span.set_attribute("taic.delegate.status", delegate_status)
+        span.set_attribute("taic.delegate.error.count", len(failed_tools))
+        if failed_tools:
+            span.set_attribute(
+                "taic.delegate.failed_tools",
+                json.dumps(failed_tools),
             )
+        span.set_attribute(
+            "taic.delegate.duration_ms",
+            round((time.perf_counter() - started) * 1000, 2),
+        )
 
-    combined_data = "\n\n---\n\n".join(results)
+        logger.info(
+            "Delegated analysis completed tools=%s duration=%.2fs "
+            "input_tokens=%s output_tokens=%s result_chars=%d",
+            ",".join(tool_names),
+            time.perf_counter() - started,
+            usage_attributes.get("gen_ai.usage.input_tokens"),
+            usage_attributes.get("gen_ai.usage.output_tokens"),
+            len(result),
+        )
 
-    system_prompt = (
-        runtime.delegate_system_prompt
-        or """You are an expert accident investigator and analyst. You will be given the combined output of one or more tool calls and asked to analyse it.
-Provide a concise, well-structured analysis. Focus on extracting key findings, patterns, and insights."""
-    )
+    return result
 
-    response = runtime.analysis_client.responses.create(
-        model=runtime.analysis_model,
-        instructions=system_prompt,
-        input=f"## Tool Results\n\n{combined_data}\n\n## Instructions\n\n{instruction}",
-        store=False,
-    )
 
-    return response.output_text
+TOOLS = (
+    read_skill,
+    search,
+    read_report,
+    documentation,
+    analyze_results,
+    search_report_text,
+    delegate_analysis,
+)
+TOOL_BY_NAME = {tool.__name__: tool for tool in TOOLS}
+DELEGATABLE_TOOL_NAMES = frozenset(TOOL_BY_NAME) - {"delegate_analysis"}

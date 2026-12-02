@@ -16,8 +16,8 @@ from tests.admin_fakes import (
     FakeTraceService,
 )
 
+EXPECTED_ACTIVE = 2
 EXPECTED_USER_MESSAGES = 1
-EXPECTED_WITH_ADMINS = 2
 
 
 @pytest.fixture
@@ -27,7 +27,6 @@ def api_client(monkeypatch):
     Yields:
         tuple: Test client and fake stores.
     """
-    monkeypatch.setenv("ADMIN_USERS", "admin@example.com")
     monkeypatch.setenv("DEV", "false")
     monkeypatch.delenv("NO_LOGIN", raising=False)
 
@@ -36,7 +35,12 @@ def api_client(monkeypatch):
 
     @app.get("/login-as")
     def login_as(request: Request, email: str):
-        request.session["user"] = {"name": email, "email": email}
+        roles = ["TAIC.Admin"] if email == "admin@example.com" else []
+        request.session["user"] = {
+            "name": email,
+            "email": email,
+            "roles": roles,
+        }
         return {"ok": True}
 
     conversations = FakeConversationStore()
@@ -81,22 +85,23 @@ def test_api_session_and_overview(api_client):
     session = client.get("/api/admin/session").json()
     assert session["admin"] == "admin@example.com"
     assert session["csrf_token"]
+    assert session["environment"]
 
     overview = client.get("/api/admin/overview")
     assert overview.status_code == HTTPStatus.OK
     body = overview.json()
-    assert body["stats"]["conversations_active"] == 1
-    assert body["stats"]["conversations_7d"] == 1
-    assert body["stats"]["conversations_30d"] == 1
+    assert body["stats"]["conversations_active"] == EXPECTED_ACTIVE
+    assert body["stats"]["conversations_7d"] == EXPECTED_ACTIVE
+    assert body["stats"]["conversations_30d"] == EXPECTED_ACTIVE
     assert body["stats"]["cost_7d"] > 0
     assert body["stats"]["cost_30d"] > 0
     assert body["stats"]["avg_cost_30d"] > 0
     assert body["stats"]["avg_user_messages_30d"] == EXPECTED_USER_MESSAGES
-    assert body["stats"]["users_7d"] == 1
-    assert body["stats"]["users_30d"] == 1
+    assert body["stats"]["users_7d"] == EXPECTED_ACTIVE
+    assert body["stats"]["users_30d"] == EXPECTED_ACTIVE
     assert body["versions"][0]["version"] == "1.0"
-    assert body["versions"][0]["conversations"] == 1
-    assert body["recent_conversations"][0]["trace_cost"] > 0
+    assert body["versions"][0]["conversations"] == EXPECTED_ACTIVE
+    assert any(row["trace_cost"] for row in body["recent_conversations"])
 
 
 def test_api_conversation_detail_and_mutation(api_client):
@@ -113,31 +118,18 @@ def test_api_conversation_detail_and_mutation(api_client):
     assert body["transcript"]
 
     rejected = client.post(
-        "/api/admin/conversations/testuser/"
-        "11111111-1111-1111-1111-111111111111/delete",
+        "/api/admin/conversations/testuser/11111111-1111-1111-1111-111111111111/delete",
     )
     assert rejected.status_code == HTTPStatus.FORBIDDEN
     assert conversations.deleted == []
 
     allowed = client.post(
-        "/api/admin/conversations/testuser/"
-        "11111111-1111-1111-1111-111111111111/delete",
+        "/api/admin/conversations/testuser/11111111-1111-1111-1111-111111111111/delete",
         headers={"X-CSRF-Token": _csrf(client)},
     )
     assert allowed.status_code == HTTPStatus.OK
     assert allowed.json()["ok"] is True
     assert conversations.deleted
-
-
-def test_api_overview_can_include_admins(api_client):
-    """The dashboard can opt into admin-owned conversations."""
-    client, _ = api_client
-    _login(client)
-
-    response = client.get("/api/admin/overview?include_admins=true")
-
-    assert response.status_code == HTTPStatus.OK
-    assert response.json()["stats"]["conversations_active"] == EXPECTED_WITH_ADMINS
 
 
 def test_api_overview_filters_app_version(api_client):
@@ -150,4 +142,4 @@ def test_api_overview_filters_app_version(api_client):
     assert response.status_code == HTTPStatus.OK
     body = response.json()
     assert body["selected_version"] == "1.0"
-    assert body["stats"]["conversations_active"] == 1
+    assert body["stats"]["conversations_active"] == EXPECTED_ACTIVE

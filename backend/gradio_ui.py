@@ -8,11 +8,11 @@ long-lived services, and passes them to :func:`mount_ui`.
 
 from __future__ import annotations
 
-import ast
+import json
 import logging
 import os
 import re
-import tempfile
+import time
 import traceback
 import uuid
 from dataclasses import dataclass
@@ -22,9 +22,10 @@ from typing import Any
 
 import gradio as gr
 import pandas as pd
+from gradio.utils import get_upload_folder
 
-from . import Searching, Version
-from .admin.service import current_admin, is_admin_name
+from . import searching, version
+from .admin.service import current_admin
 from .conversation import ConversationHistory
 
 _log = logging.getLogger(__name__)
@@ -39,48 +40,6 @@ class AppServices:
     conversation_store: Any
     knowledge_search_store: Any
     static_path: Path
-
-
-_services: AppServices | None = None
-
-
-def configure_services(
-    *,
-    searching: Any,
-    assistant: Any,
-    conversation_store: Any,
-    knowledge_search_store: Any,
-    static_path: Path,
-) -> AppServices:
-    """Register the application services used by UI handlers.
-
-    Returns:
-        AppServices: The registered service container.
-    """
-    global _services  # noqa: PLW0603
-    _services = AppServices(
-        searching=searching,
-        assistant=assistant,
-        conversation_store=conversation_store,
-        knowledge_search_store=knowledge_search_store,
-        static_path=static_path,
-    )
-    return _services
-
-
-def get_services() -> AppServices:
-    """Return the registered application services.
-
-    Returns:
-        AppServices: The active service container.
-
-    Raises:
-        RuntimeError: If services have not been configured.
-    """
-    if _services is None:
-        msg = "Application services have not been configured"
-        raise RuntimeError(msg)
-    return _services
 
 
 DEV_MODE_BANNER = """
@@ -100,7 +59,61 @@ def is_dev_mode() -> bool:
     return os.getenv("DEV", "false").strip().lower() == "true"
 
 
-def get_welcome_message(request: gr.Request):
+def _delete_confirmation_js(label: str, value: str) -> str:
+    """Build a JavaScript confirmation handler with safely encoded values.
+
+    Parameters:
+        label: Human-readable name shown in the confirmation dialog.
+        value: Value returned when the user confirms.
+
+    Returns:
+        str: JavaScript event handler source.
+    """
+    return (
+        "() => {"
+        f"const label = {json.dumps(label)};"
+        "const message = 'Are you sure you want to delete\\n\\n' + label + "
+        "'\\n\\nThis action cannot be undone.';"
+        f"return confirm(message) ? {json.dumps(value)} : null;"
+        "}"
+    )
+
+
+_UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+# Write exports inside Gradio's cache so DownloadButton serves them in place
+# instead of making a second copy that would also need cleaning up.
+_EXPORT_DIR = Path(get_upload_folder()) / "taic_search_exports"
+_EXPORT_TTL_SECONDS = 6 * 60 * 60
+
+
+def _safe_filename_component(value: str, max_length: int = 20) -> str:
+    """Return a filesystem-safe filename component.
+
+    Parameters:
+        value: Raw text to sanitise.
+        max_length: Maximum length of the returned component.
+
+    Returns:
+        str: Sanitised component, or ``"search"`` when nothing usable remains.
+    """
+    cleaned = _UNSAFE_FILENAME_CHARS.sub("_", value).strip("._-")
+    return cleaned[:max_length] or "search"
+
+
+def _cleanup_expired_exports() -> None:
+    """Remove stale search-export files from the temporary export directory."""
+    if not _EXPORT_DIR.exists():
+        return
+    cutoff = time.time() - _EXPORT_TTL_SECONDS
+    for path in _EXPORT_DIR.iterdir():
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:  # noqa: PERF203 - skip files that disappear mid-cleanup
+            _log.debug("Could not remove expired export %s", path, exc_info=True)
+
+
+def get_welcome_message(request: gr.Request, *, services: AppServices):
     """Get welcome message with user name and version info.
 
     Returns:
@@ -109,15 +122,13 @@ def get_welcome_message(request: gr.Request):
     admin_link = ""
     try:
         fastapi_request = request.request
-        if (
-            fastapi_request is not None and current_admin(fastapi_request) is not None
-        ) or is_admin_name(request.username):
+        if fastapi_request is not None and current_admin(fastapi_request) is not None:
             admin_link = " • [Admin console](/admin)"
     except Exception:  # noqa: BLE001 - the header must never break the page
         _log.debug("Could not determine admin link visibility", exc_info=True)
     return (
         request.username,
-        f"**Data:** {get_services().searching.last_updated} • **App:** {Version.get_display_version()} • **DB:** {get_services().searching.db_version}{admin_link}",
+        f"**Data:** {services.searching.last_updated} • **App:** {version.get_display_version()} • **DB:** {services.searching.db_version}{admin_link}",
     )
 
 
@@ -147,13 +158,13 @@ TAIC_theme = gr.themes.Default(
 )
 
 
-def get_footer():
+def get_footer(*, services: AppServices):
     """Read and return the footer HTML content.
 
     Returns:
         gr.HTML component with footer content.
     """
-    with (get_services().static_path / "footer.html").open(
+    with (services.static_path / "footer.html").open(
         "r",
         encoding="utf-8",
     ) as f:
@@ -224,6 +235,8 @@ def create_or_update_conversation(
     conversation_id,
     conversation_title,
     history: ConversationHistory,
+    *,
+    services: AppServices,
 ):
     """Create or update a conversation in storage.
 
@@ -244,9 +257,15 @@ def create_or_update_conversation(
         % 3
         == 1
     ):
-        conversation_title = get_services().assistant.provide_conversation_title(
-            history,
-        )
+        try:
+            conversation_title = services.assistant.provide_conversation_title(
+                history,
+            )
+        except Exception:  # noqa: BLE001 - title generation is cosmetic
+            _log.exception(
+                "Failed to generate conversation title for %s; saving without it",
+                conversation_id,
+            )
 
     _log.info(f"Looking at updating conversation {conversation_id} for user {username}")
 
@@ -264,12 +283,12 @@ def create_or_update_conversation(
     cleaned_conversation_id = match.group(0) if match else conversation_id
 
     # Store using blob storage (JSON in blob + metadata in table)
-    success = get_services().conversation_store.create_or_update_conversation(
+    success = services.conversation_store.create_or_update_conversation(
         username=username,
         conversation_id=cleaned_conversation_id,
         history=history,
         conversation_title=conversation_title,
-        db_version=get_services().searching.db_version,
+        db_version=services.searching.db_version,
     )
 
     if not success:
@@ -280,7 +299,7 @@ def create_or_update_conversation(
     return conversation_title
 
 
-def get_user_conversations_metadata(request: gr.Request):
+def get_user_conversations_metadata(request: gr.Request, *, services: AppServices):
     """Get conversation metadata for the current user.
 
     Returns:
@@ -289,10 +308,15 @@ def get_user_conversations_metadata(request: gr.Request):
     username = request.username
 
     # Get only conversation metadata (no full message history)
-    return get_services().conversation_store.get_user_conversations_metadata(username)
+    return services.conversation_store.get_user_conversations_metadata(username)
 
 
-def load_conversation(request: gr.Request, conversation_id: str):
+def load_conversation(
+    request: gr.Request,
+    conversation_id: str,
+    *,
+    services: AppServices,
+):
     """Load a conversation from storage.
 
     Returns:
@@ -305,14 +329,14 @@ def load_conversation(request: gr.Request, conversation_id: str):
     )
 
     # Load the full conversation with message history
-    conversation = get_services().conversation_store.load_single_conversation(
+    conversation = services.conversation_store.load_single_conversation(
         username,
         conversation_id,
     )
     if conversation:
         # Check version compatibility
         stored_version = conversation.get("app_version")
-        is_compatible, version_message = Version.is_compatible(stored_version or "")
+        is_compatible, version_message = version.is_compatible(stored_version or "")
 
         if not is_compatible:
             _log.info(
@@ -379,6 +403,8 @@ def delete_conversation(  # noqa: PLR0913, PLR0917
     current_conv_id: gr.State,
     current_conv_title: gr.State,
     to_delete: str | None,
+    *,
+    services: AppServices,
 ):
     """Delete a conversation and clear current conversation state if needed.
 
@@ -391,6 +417,7 @@ def delete_conversation(  # noqa: PLR0913, PLR0917
         current_conv_id (gr.State): Current conversation ID state.
         current_conv_title (gr.State): Current conversation title state.
         to_delete (str | None): ID of the conversation to delete, or None if cancelled.
+        services: Application services used by the handler.
 
     Returns:
         Tuple of (updated conversation state, chatbot, conversation id, title, button).
@@ -420,7 +447,7 @@ def delete_conversation(  # noqa: PLR0913, PLR0917
         current_conv_title = None
         new_conversation_button = gr.Button(visible=False)
 
-    success = get_services().conversation_store.delete_conversation(
+    success = services.conversation_store.delete_conversation(
         username,
         to_delete,
     )
@@ -440,7 +467,7 @@ def delete_conversation(  # noqa: PLR0913, PLR0917
     )
 
 
-def get_user_search_history(request: gr.Request):
+def get_user_search_history(request: gr.Request, *, services: AppServices):
     """Get search history for the current user.
 
     Returns:
@@ -449,7 +476,7 @@ def get_user_search_history(request: gr.Request):
     username = request.username
 
     # Get only search metadata (no full detailed data)
-    searches = get_services().knowledge_search_store.get_user_search_history(
+    searches = services.knowledge_search_store.get_user_search_history(
         username,
         limit=20,
     )
@@ -459,107 +486,11 @@ def get_user_search_history(request: gr.Request):
     return searches
 
 
-def load_previous_search(request: gr.Request, search_id: str):
-    """Load a previous search from storage.
-
-    Returns:
-        Tuple of search parameters, results, plots, and metadata.
-    """
-    username = request.username
-
-    _log.info(f"[orange]Loading search {search_id} for user {username}[/orange]")
-
-    # Load the full search with detailed data
-    search_data = get_services().knowledge_search_store.load_detailed_search(
-        username,
-        search_id,
-    )
-    if search_data:
-        # Extract search settings from detailed data
-        results = search_data["results"]
-
-        # Return values to populate the search form
-        query = search_data["query"]
-        year_range = ast.literal_eval(search_data["year_range"])
-
-        # Map document types back to UI format
-        document_type_reverse_mapping = {
-            "safety_issue": "Safety issues",
-            "recommendation": "Safety recommendations",
-            "section": "Report sections",
-            "summary": "Report summaries",
-        }
-        mapped_document_types = ast.literal_eval(search_data["document_types"])
-        if isinstance(mapped_document_types, list):
-            document_type = [
-                document_type_reverse_mapping.get(dt, dt)
-                for dt in mapped_document_types
-            ]
-        else:
-            document_type = document_type_reverse_mapping.get(
-                mapped_document_types,
-                mapped_document_types,
-            )
-
-        mode_mapping = {
-            0: "Aviation",
-            1: "Rail",
-            2: "Maritime",
-        }
-        modes = ast.literal_eval(search_data["modes"])
-        if isinstance(modes, list):
-            modes = [mode_mapping.get(mode, mode) for mode in modes]
-        else:
-            modes = [mode_mapping.get(modes, modes)]
-        agencies = ast.literal_eval(search_data["agencies"])
-        relevance = search_data["relevance_threshold"]
-
-        plots = search_data.get("plots", {})
-
-        _log.info(f"[bold green]✓ Loaded search {search_id}[/bold green]")
-
-        return (
-            query,
-            year_range[0],
-            year_range[1],
-            document_type,
-            modes,
-            agencies,
-            relevance,
-            results,
-            search_data["download_dict"],
-            search_data["message"],
-            plots.get("document_type"),
-            plots.get("mode"),
-            plots.get("year"),
-            plots.get("agency"),
-            plots.get("event_type"),
-        )
-
-    _log.error(f"[bold red]✗ Failed to load search {search_id}[/bold red]")
-
-    return (
-        "",  # query
-        2007,  # year_range start
-        datetime.now(tz=timezone.utc).year,  # year_range end
-        [],  # document_type
-        [],  # modes
-        [],  # agencies
-        0.6,  # relevance
-        [],  # results
-        {},  # download_dict
-        "",  # message
-        None,  # document_type plot
-        None,  # mode plot
-        None,  # year plot
-        None,  # agency plot
-        None,  # event_type plot
-    )
-
-
 def delete_search(
     request: gr.Request,
     search_id_to_delete: gr.State,
+    *,
+    services: AppServices,
 ):
     """Delete a search.
 
@@ -571,7 +502,7 @@ def delete_search(
         _log.info("[orange]Deletion of search cancelled by user[/orange]")
         return
 
-    success = get_services().knowledge_search_store.delete_search_log(
+    success = services.knowledge_search_store.delete_search_log(
         username,
         search_id_to_delete,
     )
@@ -597,7 +528,7 @@ def create_complete_search_params(
     """Create complete SearchParams by filling in defaults for any missing fields.
 
     Returns:
-        Searching.SearchParams with all fields populated.
+        searching.SearchParams with all fields populated.
     """
     search_type = (
         "none"
@@ -618,7 +549,7 @@ def create_complete_search_params(
         document_type_mapping[dt] for dt in document_type if dt in document_type_mapping
     ]
 
-    return Searching.SearchParams(
+    return searching.SearchParams(
         query=query,
         search_type=search_type,
         year_range=year_range,
@@ -632,7 +563,7 @@ def format_search_results(  # noqa: PLR0913, PLR0917
     results: pd.DataFrame,
     plots: dict,
     info: dict,
-    search_settings: Searching.SearchParams,
+    search_settings: searching.SearchParams,
     search_start_time: datetime,
     username: str,
 ):
@@ -643,15 +574,7 @@ def format_search_results(  # noqa: PLR0913, PLR0917
         download dict, plots dict).
     """
     results_to_download = results.copy()
-    # Format the results to be displayed in the dataframe
     if not results.empty:
-        results["agency_id"] = results.apply(
-            lambda x: (
-                f"<a href='{x['url']}' style='color: #1a73e8; text-decoration-line: underline;'>{x['agency_id']}</a>"
-            ),
-            axis=1,
-        )
-        results = results.drop(columns=["url"])
         message = f"""Found {info["relevant_results"]} results from database.
 _These are the relevant results (out of {info["total_results"]}) from the search of the database, there is a no guarantee of its completeness._"""
 
@@ -687,10 +610,12 @@ _These are the relevant results (out of {info["total_results"]}) from the search
 
 
 def perform_actual_search(
-    settings: Searching.SearchParams,
+    settings: searching.SearchParams,
     relevance: float,
     limit: int = 5000,
     username: str | None = None,
+    *,
+    services: AppServices,
 ):
     """Execute the actual search against the vector database with logging.
 
@@ -711,7 +636,7 @@ def perform_actual_search(
     )
     start = datetime.now(tz=timezone.utc)
     try:
-        results, info, plots = get_services().searching.knowledge_search(
+        results, info, plots = services.searching.knowledge_search(
             settings,
             relevance=relevance,
             limit=limit,
@@ -767,6 +692,8 @@ def perform_search(  # noqa: PLR0913, PLR0917
     modes: list,
     agencies: list,
     relevance: float,
+    *,
+    services: AppServices,
 ):
     """Execute a complete search workflow: search, format, store, and return results.
 
@@ -811,6 +738,7 @@ def perform_search(  # noqa: PLR0913, PLR0917
             settings=search_settings,
             relevance=relevance,
             username=username,
+            services=services,
         )
 
         results, results_info, message, download_dict, plots = format_search_results(
@@ -874,7 +802,7 @@ def perform_search(  # noqa: PLR0913, PLR0917
     else:
         search_id = str(uuid.uuid4())
         try:
-            get_services().knowledge_search_store.store_search_log(
+            services.knowledge_search_store.store_search_log(
                 username=username,
                 search_id=search_id,
                 search_settings=search_settings,
@@ -907,15 +835,19 @@ def perform_search(  # noqa: PLR0913, PLR0917
         # Provide more actionable message for timeouts (likely vector embedding hang)
         if error_info.get("error_type") == "TimeoutError":
             msg = (
-                "Vector search timed out — the embedding service (Azure OpenAI) did not respond in time. "
-                "This usually means the Azure OpenAI endpoint is slow or unreachable.\n"
-                f"Details: {error_info['error']}\n"
+                "Vector search timed out — the embedding service (Azure OpenAI) "
+                "did not respond in time. This usually means the Azure OpenAI "
+                "endpoint is slow or unreachable.\n"
                 f"Query: {query!r}\n"
-                "Try again with a shorter query, use FTS (wrap query in quotes), or contact support with the query and time. "
-                f"Trace: {error_info['error_trace'][:2000]}"
+                "Try again with a shorter query, use FTS (wrap query in quotes), "
+                "or contact support with the query and time."
             )
         else:
-            msg = f"An error has occurred during your search, please refresh page and try again.\nError: \n{error_info}"
+            msg = (
+                "An error has occurred during your search. Please refresh the "
+                "page and try again. If it keeps happening, contact support and "
+                "quote the time of the search."
+            )
         raise gr.Error(
             title="Error while conducting search",
             message=msg,
@@ -939,31 +871,47 @@ def update_download_button(download_dict: dict):
     """Create a temporary file with search results and update the download button.
 
     Returns:
-        gr.DownloadButton with the file path, or hidden if no results.
+        gr.DownloadButton with the file path, or hidden if no usable results.
     """
-    if download_dict["results"] is None or download_dict["results"].empty:
+    results = download_dict.get("results")
+    settings = download_dict.get("settings")
+    search_start_time = download_dict.get("search_start_time")
+    if (
+        results is None
+        or not isinstance(results, pd.DataFrame)
+        or results.empty
+        or not isinstance(settings, searching.SearchParams)
+        or not isinstance(search_start_time, datetime)
+    ):
         return gr.DownloadButton(visible=False)
-    save_name = f"{download_dict['settings'].query[: min(20, len(download_dict['settings'].query))]}_{download_dict['search_start_time'].strftime('%Y-%m-%d_%H-%M-%S')}.xlsx"
-    temp_dir = Path(tempfile.mkdtemp())
-    file_path = temp_dir / save_name
 
+    save_name = (
+        f"{_safe_filename_component(settings.query)}"
+        f"_{search_start_time.strftime('%Y-%m-%d_%H-%M-%S')}"
+        f"_{uuid.uuid4().hex[:8]}.xlsx"
+    )
+    _EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    _cleanup_expired_exports()
+    file_path = _EXPORT_DIR / save_name
+
+    username = download_dict.get("username", "unknown")
     summary_data = [
         [
             "This spreadsheet contains the results of a search conducted using the TAIC knowledge search tool.",
             "",
         ],
         [
-            f"The search was conducted on {download_dict['search_start_time'].strftime('%Y-%m-%d %H:%M:%S')} by {download_dict['username']}. The settings used for the search can be found below and the full results can be found in the 'Results' sheet.",
+            f"The search was conducted on {search_start_time.strftime('%Y-%m-%d %H:%M:%S')} by {username}. The settings used for the search can be found below and the full results can be found in the 'Results' sheet.",
             "",
         ],
     ]
-    for key, value in download_dict["settings"]._asdict().items():
+    for key, value in settings._asdict().items():
         summary_data.append([f"{key}:", str(value)])
     summary_df = pd.DataFrame(summary_data, columns=["Setting", "Value"])
 
     with pd.ExcelWriter(file_path, engine="xlsxwriter") as writer:
         summary_df.to_excel(writer, index=False, header=False, sheet_name="Summary")
-        download_dict["results"].to_excel(writer, index=False, sheet_name="Results")
+        results.to_excel(writer, index=False, sheet_name="Results")
 
     return gr.DownloadButton(
         label="Download results (spreadsheet)",
@@ -996,13 +944,81 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
     Returns:
         The FastAPI app with both Gradio interfaces mounted.
     """
-    configure_services(
+    services = AppServices(
         searching=searching,
         assistant=assistant,
         conversation_store=conversation_store,
         knowledge_search_store=knowledge_search_store,
         static_path=static_path,
     )
+
+    def welcome(request: gr.Request):
+        return get_welcome_message(request, services=services)
+
+    def conversations_metadata(request: gr.Request):
+        return get_user_conversations_metadata(request, services=services)
+
+    def search_history(request: gr.Request):
+        return get_user_search_history(request, services=services)
+
+    def save_conversation(
+        request: gr.Request,
+        conversation_id,
+        conversation_title,
+        history: ConversationHistory,
+    ):
+        return create_or_update_conversation(
+            request,
+            conversation_id,
+            conversation_title,
+            history,
+            services=services,
+        )
+
+    def remove_conversation(  # noqa: PLR0913, PLR0917
+        request: gr.Request,
+        current_conv: gr.State,
+        chatbot: gr.Chatbot,
+        current_conv_id: gr.State,
+        current_conv_title: gr.State,
+        to_delete: str | None,
+    ):
+        return delete_conversation(
+            request,
+            current_conv,
+            chatbot,
+            current_conv_id,
+            current_conv_title,
+            to_delete,
+            services=services,
+        )
+
+    def remove_search(request: gr.Request, search_id_to_delete: gr.State):
+        return delete_search(request, search_id_to_delete, services=services)
+
+    def run_search(  # noqa: PLR0913, PLR0917
+        username: str,
+        query: str,
+        year_range_start: int,
+        year_range_end: int,
+        document_type: list,
+        modes: list,
+        agencies: list,
+        relevance: float,
+    ):
+        return perform_search(
+            username,
+            query,
+            year_range_start,
+            year_range_end,
+            document_type,
+            modes,
+            agencies,
+            relevance,
+            services=services,
+        )
+
+    _cleanup_expired_exports()
     with gr.Blocks(  # noqa: PLR1702
         title="TAIC smart tools",
         fill_height=True,
@@ -1022,7 +1038,7 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
             _logout_button = gr.Button("Logout", link="/logout")
 
         smart_tools.load(
-            get_welcome_message,
+            welcome,
             inputs=None,
             outputs=[username_display, data_update],
         )
@@ -1076,33 +1092,21 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                 )
 
                 smart_tools.load(
-                    fn=get_user_conversations_metadata,
+                    fn=conversations_metadata,
                     inputs=None,
                     outputs=user_conversations,
                 )
 
                 assistant_process = new_input.change(
-                    get_services().assistant.process_input,
+                    services.assistant.process_input,
                     inputs=[current_conversation, username, current_conversation_id],
                     outputs=[current_conversation, chatbot_interface],
                     trigger_mode="once",
                 )
                 _ui_update = (
                     assistant_process
-                    .then(
-                        create_or_update_conversation,
-                        inputs=[
-                            current_conversation_id,
-                            current_conversation_title,
-                            current_conversation,
-                        ],
-                        outputs=current_conversation_title,
-                    )
-                    .then(
-                        get_user_conversations_metadata,
-                        inputs=None,
-                        outputs=user_conversations,
-                    )
+                    # Re-enable input before the (potentially slow) storage and
+                    # title-generation work so the UI does not appear locked.
                     .then(
                         lambda: gr.Textbox(interactive=True),
                         None,
@@ -1113,6 +1117,20 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                         None,
                         new_conversation_button,
                     )
+                    .then(
+                        save_conversation,
+                        inputs=[
+                            current_conversation_id,
+                            current_conversation_title,
+                            current_conversation,
+                        ],
+                        outputs=current_conversation_title,
+                    )
+                    .then(
+                        conversations_metadata,
+                        inputs=None,
+                        outputs=user_conversations,
+                    )
                 )
                 with gr.Row():
                     with gr.Column(scale=1):
@@ -1120,7 +1138,7 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
 
                         to_delete = gr.JSON(None, visible="hidden")
                         to_delete.change(
-                            fn=delete_conversation,
+                            fn=remove_conversation,
                             inputs=[
                                 current_conversation,
                                 chatbot_interface,
@@ -1136,7 +1154,7 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                                 new_conversation_button,
                             ],
                         ).then(
-                            get_user_conversations_metadata,
+                            conversations_metadata,
                             inputs=None,
                             outputs=user_conversations,
                         )
@@ -1172,13 +1190,10 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                                                 new_conversation_button,
                                             ],
                                         )
-                                        js = f"""
-                                        () => {{
-                                            return confirm(`Are you sure you want to delete\n\n{conversation["conversation_title"]}\n\nThis action cannot be undone.`)
-                                                ? '{conversation["id"]}'
-                                                : null;
-                                        }}
-                                        """
+                                        js = _delete_confirmation_js(
+                                            conversation["conversation_title"],
+                                            conversation["id"],
+                                        )
                                         gr.Button(
                                             "delete conversation",
                                             size="sm",
@@ -1230,7 +1245,7 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                         current_conversation_title,
                     ],
                 ).then(
-                    get_user_conversations_metadata,
+                    conversations_metadata,
                     inputs=None,
                     outputs=user_conversations,
                 ).then(
@@ -1301,7 +1316,7 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                 search_results_to_download = gr.State(None)
                 user_search_history = gr.State([])
                 smart_tools.load(
-                    get_user_search_history,
+                    search_history,
                     inputs=None,
                     outputs=user_search_history,
                 )
@@ -1323,7 +1338,7 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                             "str",
                             "str",
                             "str",
-                            "html",
+                            "str",
                             "str",
                         ],
                         show_search="search",
@@ -1334,11 +1349,11 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                         gr.Markdown("## Previous searches")
 
                         search_id_to_delete.change(
-                            delete_search,
+                            remove_search,
                             inputs=search_id_to_delete,
                             outputs=None,
                         ).then(
-                            get_user_search_history,
+                            search_history,
                             inputs=None,
                             outputs=user_search_history,
                         )
@@ -1366,41 +1381,11 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                                         container=False,
                                     )
 
+                                    js = _delete_confirmation_js(
+                                        query_text,
+                                        search["search_id"],
+                                    )
                                     with gr.Column(min_width=40):
-
-                                        def create_load_search_function(search_id):
-                                            def load_func(request: gr.Request):
-                                                return load_previous_search(
-                                                    request,
-                                                    search_id,
-                                                )
-
-                                            return load_func
-
-                                        gr.Button("load", size="sm").click(
-                                            fn=create_load_search_function(
-                                                search["search_id"],
-                                            ),
-                                            inputs=None,
-                                            outputs=[
-                                                query,
-                                                year_range_start,
-                                                year_range_end,
-                                                document_type,
-                                                modes,
-                                                agencies,
-                                                relevance,
-                                                *search_outputs,
-                                            ],
-                                        )
-
-                                        js = f"""
-                                        () => {{
-                                            return confirm(`Are you sure you want to delete\n\n{query_text}\n\nThis action cannot be undone.`)
-                                                ? '{search["search_id"]}'
-                                                : null;
-                                        }}
-                                        """
                                         gr.Button(
                                             "delete",
                                             size="sm",
@@ -1506,13 +1491,13 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
                     search_results_to_download,
                     download_button,
                 ).then(
-                    get_user_search_history,
+                    search_history,
                     inputs=None,
                     outputs=user_search_history,
                 )
 
                 query.submit(
-                    perform_search,
+                    run_search,
                     inputs=[
                         username,
                         query,
@@ -1528,7 +1513,7 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
 
             with gr.TabItem("Documentation"):
                 # read the contents of the user-documentation.md file
-                with (get_services().static_path / "user-documentation.html").open(
+                with (services.static_path / "user-documentation.html").open(
                     "r",
                 ) as doc_file:
                     documentation_content = doc_file.read()
@@ -1555,12 +1540,12 @@ def mount_ui(  # noqa: C901, PLR0913, PLR0914, PLR0915
             if is_dev_mode():
                 gr.HTML(DEV_MODE_BANNER, padding=False)
             gr.Markdown("# TAIC smart tools")
-            gr.Markdown(f"**App version:** {Version.get_display_version()}")
+            gr.Markdown(f"**App version:** {version.get_display_version()}")
             gr.Markdown("Please login to continue:")
             gr.Button("Login", link="/login")
             gr.Button("📚 Documentation", link="/documentation", variant="primary")
 
-        _footer = get_footer()
+        _footer = get_footer(services=services)
 
     return gr.mount_gradio_app(
         fastapi_app,

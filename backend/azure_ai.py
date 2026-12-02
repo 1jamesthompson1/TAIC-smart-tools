@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import openai
@@ -30,14 +31,26 @@ _COGNITIVE_SERVICES_SCOPE = "https://cognitiveservices.azure.com/.default"
 _OBSERVABILITY_STATE: dict[str, bool] = {"configured": False, "enabled": False}
 
 
+@lru_cache(maxsize=1)
+def get_credential() -> DefaultAzureCredential:
+    """Return the process-wide non-interactive Azure credential.
+
+    Returns:
+        DefaultAzureCredential: Credential shared by storage, search, OpenAI,
+            and telemetry clients.
+    """
+    return DefaultAzureCredential(exclude_interactive_browser_credential=True)
+
+
+@lru_cache(maxsize=1)
 def _get_token_provider() -> Callable[[], str]:
     """Return a callable that supplies Azure OpenAI bearer tokens.
 
     Returns:
-        Callable[[], str]: Token provider backed by DefaultAzureCredential.
+        Callable[[], str]: Token provider backed by the shared credential.
     """
     return get_bearer_token_provider(
-        DefaultAzureCredential(exclude_interactive_browser_credential=True),
+        get_credential(),
         _COGNITIVE_SERVICES_SCOPE,
     )
 

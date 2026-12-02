@@ -16,7 +16,7 @@ from agent_framework import (
     Message,
 )
 
-from backend.Assistant import Assistant
+from backend.assistant import Assistant
 from backend.assistant_turn import AssistantTurn
 from backend.conversation import ConversationHistory
 
@@ -163,6 +163,27 @@ def test_conversation_history_add_message():
     assert entry.model_items == []
 
 
+def test_legacy_reasoning_is_not_replayed_to_model():
+    """Reasoning from pre-flag conversations is excluded from model input."""
+    history = ConversationHistory(
+        [
+            {"role": "user", "content": "Hello", "model_items": []},
+            {
+                "role": "assistant",
+                "content": "Old reasoning text.",
+                "metadata": {"title": "🧠 Reasoning"},
+                "model_items": [],
+            },
+            {"role": "assistant", "content": "The answer.", "model_items": []},
+        ],
+    )
+
+    assert history.to_model_items() == [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "The answer."},
+    ]
+
+
 def test_conversation_history_to_gradio():
     """Test Gradio and model adapters for reasoning and tool cards."""
     history = ConversationHistory([])
@@ -207,12 +228,17 @@ def test_conversation_history_to_gradio():
     assert function_call.role == "assistant"
     assert "search_knowledge" in function_call.content
     assert "Found 3 relevant ATSB investigations." in function_call.content
-    # Verify the model item format flattens correctly
+    # Reasoning is display-only and must not be replayed to the model.
+    assert thought_message.metadata["display_only"] is True
     model_items = history.to_model_items()
     expected_ai_item_count = (
-        6  # user, assistant, user, thought, function_call, function_call_output
+        5  # user, assistant, user, function_call, function_call_output
     )
     assert len(model_items) == expected_ai_item_count
+    assert all(
+        "I need to find information about ATSB investigations." not in str(item)
+        for item in model_items
+    )
     assert model_items[-1]["type"] == "function_call_output"
     assert model_items[-1]["output"] == "Found 3 relevant ATSB investigations."
     assert model_items[-2]["type"] == "function_call"
@@ -370,7 +396,6 @@ def test_process_input_uses_agent_framework_loop(mock_searcher):
 
     model_items = history.to_model_items()
     assert [item.get("type", "message") for item in model_items] == [
-        "message",
         "message",
         "function_call",
         "function_call_output",
@@ -560,6 +585,7 @@ def test_storage_uses_canonical_entry_shape():
             "metadata",
             "model_items",
             "display_suffix",
+            "kind",
         }
         assert isinstance(item["model_items"], list)
         assert "display" not in item
@@ -583,24 +609,26 @@ def test_completion_time_is_rendered_but_not_sent_to_model():
     }
 
 
-def test_storage_reads_legacy_flat_and_display_ai_entries():
-    """Old flat and display/ai blobs remain readable."""
+def test_storage_reads_legacy_display_ai_entries():
+    """Legacy display/ai blobs remain readable."""
     history = ConversationHistory([
-        {"role": "user", "content": "Old flat message"},
         {
             "display": {"role": "assistant", "content": "Old display message"},
             "ai": {"role": "assistant", "content": "Old display message"},
         },
     ])
 
-    assert [entry.content for entry in history] == [
-        "Old flat message",
-        "Old display message",
-    ]
+    assert [entry.content for entry in history] == ["Old display message"]
     assert history.to_gradio()[0] == {
-        "role": "user",
-        "content": "Old flat message",
+        "role": "assistant",
+        "content": "Old display message",
     }
+
+
+def test_storage_rejects_pre_0_3_flat_entries():
+    """Flat role/content entries from before the canonical format are unsupported."""
+    with pytest.raises(ValueError, match=r"pre-0\.3"):
+        ConversationHistory([{"role": "user", "content": "Old flat message"}])
 
 
 def test_history_merges_consecutive_reasoning_items():
@@ -734,7 +762,7 @@ def test_history_dedupes_streamed_tool_arguments():
     assert "README" in tool_entries[0].content
 
 
-@patch("backend.Assistant.Assistant.process_input")
+@patch("backend.assistant.Assistant.process_input")
 def test_basic_conversation_flow(mock_process, mock_assistant):
     """Test basic conversation processing."""
     history = ConversationHistory([])
@@ -785,7 +813,7 @@ def test_history_format_validation():
     assert len(history) == 1
 
     # Invalid format should raise error
-    with pytest.raises(ValueError, match="role and content"):
+    with pytest.raises(ValueError, match=r"pre-0\.3"):
         ConversationHistory([{"invalid": "format"}])
 
 

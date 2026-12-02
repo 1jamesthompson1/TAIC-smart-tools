@@ -1,13 +1,26 @@
-export function money(value: number | null | undefined): string {
+export function money(
+  value: number | null | undefined,
+  symbol = "$",
+): string {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
     return "—";
   }
   const amount = Number(value);
-  if (amount === 0) return "$0.00";
-  if (amount < 0.0001) return "<$0.0001";
+  if (amount === 0) return `${symbol}0.00`;
+  if (amount < 0.0001) return `<${symbol}0.0001`;
   return amount < 100
-    ? `$${amount.toFixed(4)}`
-    : `$${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    ? `${symbol}${amount.toFixed(4)}`
+    : `${symbol}${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function moneyNZD(
+  value: number | null | undefined,
+  nzdPerUsd: number | null | undefined,
+): string {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return "—";
+  }
+  return money(Number(value) * Number(nzdPerUsd ?? 1.84), "NZ$");
 }
 
 export function number(value: number | null | undefined): string {
