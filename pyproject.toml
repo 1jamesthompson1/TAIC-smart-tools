@@ -44,6 +44,7 @@ dev = [
     "matplotlib>=3.10.8",
     "tiktoken>=0.12.0",
     "ruff==0.15.21",  # Keep in sync with .pre-commit-config.yaml and .github/workflows/ci.yml
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2",
 ]
 
 [tool.uv]

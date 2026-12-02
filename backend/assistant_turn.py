@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -325,7 +326,9 @@ class AssistantTurn:
         version = get_display_version()
         # Start a new trace for the turn so App Insights operation_Name is
         # the deployment environment rather than the Gradio HTTP route.
-        with tracer.start_as_current_span(environment, context=Context()) as root:
+        # Evals set TAIC_TRACE_ROOT=0 so the turn joins Promptfoo's trace.
+        root_context = None if os.getenv("TAIC_TRACE_ROOT", "1") == "0" else Context()
+        with tracer.start_as_current_span(environment, context=root_context) as root:
             root.set_attribute("deployment.environment", environment)
             root.set_attribute("service.version", version)
             with tracer.start_as_current_span("taic.turn") as span:
