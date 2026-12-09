@@ -7,7 +7,13 @@ import logging
 import os
 from datetime import datetime, timezone
 
-from agent_framework import Agent, FunctionInvocationConfiguration
+from agent_framework import (
+    Agent,
+    CharacterEstimatorTokenizer,
+    FunctionInvocationConfiguration,
+    SummarizationStrategy,
+    included_token_count,
+)
 from agent_framework.openai import OpenAIChatClient, OpenAIChatOptions
 from rich import print as rich_print
 
@@ -40,6 +46,132 @@ def resolve_model_name(model: str | None = None) -> str:
         )
         raise RuntimeError(msg)
     return resolved
+
+
+class TokenBudgetSummarizationStrategy:
+    """Summarize older messages only after a token ceiling is crossed.
+
+    The stored conversation is never modified: this strategy only changes the
+    messages sent to the model for one run. It retains the newest messages that
+    fit the target budget and summarizes older groups with the same trusted
+    chat client until the target is reached or no progress is made.
+    """
+
+    def __init__(
+        self,
+        *,
+        client,
+        max_tokens: int,
+        target_tokens: int,
+        max_summary_input_tokens: int = 250_000,
+        max_rounds: int = 3,
+    ):
+        """Create the strategy.
+
+        Args:
+            client: Trusted chat client used to generate summaries.
+            max_tokens: Token ceiling that triggers summarization.
+            target_tokens: Token budget to retain after summarization.
+            max_summary_input_tokens: Maximum tokens sent to one summary call.
+            max_rounds: Maximum summary calls per run.
+
+        Raises:
+            ValueError: If the token budgets are not positive.
+        """
+        if max_tokens <= 0 or target_tokens <= 0:
+            msg = "Token budgets must be positive"
+            raise ValueError(msg)
+        self.max_tokens = max_tokens
+        self.target_tokens = min(target_tokens, max_tokens)
+        self.max_rounds = max(1, max_rounds)
+        self.tokenizer = CharacterEstimatorTokenizer()
+        self._summarizer = SummarizationStrategy(
+            client=client,
+            target_count=1,
+            threshold=0,
+            max_summary_input_tokens=max(1, max_summary_input_tokens),
+            tokenizer=self.tokenizer,
+        )
+
+    def _retained_message_count(self, messages) -> int:
+        """Count the newest messages that fit the target token budget.
+
+        Args:
+            messages: Model-input messages.
+
+        Returns:
+            int: Number of newest messages to retain (at least one).
+        """
+        retained_tokens = 0
+        retained = 0
+        for message in reversed(messages):
+            tokens = self.tokenizer.count_tokens(getattr(message, "text", "") or "")
+            if retained and retained_tokens + tokens > self.target_tokens:
+                break
+            retained_tokens += tokens
+            retained += 1
+        return max(1, retained)
+
+    async def __call__(self, messages) -> bool:
+        """Summarize when over budget.
+
+        Args:
+            messages: Model-input messages annotated by the framework.
+
+        Returns:
+            bool: True when any messages were summarized.
+        """
+        if included_token_count(messages) <= self.max_tokens:
+            return False
+
+        changed = False
+        for _ in range(self.max_rounds):
+            if included_token_count(messages) <= self.target_tokens:
+                break
+            self._summarizer.target_count = self._retained_message_count(messages)
+            if not await self._summarizer(messages):
+                break
+            changed = True
+        return changed
+
+
+def _context_compaction(client) -> TokenBudgetSummarizationStrategy | None:
+    """Build the in-run context summarization strategy.
+
+    The full conversation remains stored in the AG-UI snapshot; only the
+    messages sent to the model are summarized. Thresholds are estimated with a
+    character-based tokenizer so no extra tokenizer dependency is required.
+
+    Args:
+        client: Trusted chat client used for summaries.
+
+    Returns:
+        TokenBudgetSummarizationStrategy | None: Strategy, or None when the
+        maximum is 0.
+    """
+    try:
+        max_tokens = int(os.getenv("ASSISTANT_CONTEXT_MAX_TOKENS", "800000"))
+        target_tokens = int(os.getenv("ASSISTANT_CONTEXT_TARGET_TOKENS", "100000"))
+        summary_input = int(
+            os.getenv("ASSISTANT_CONTEXT_SUMMARY_INPUT_TOKENS", "250000"),
+        )
+        rounds = int(os.getenv("ASSISTANT_CONTEXT_SUMMARY_ROUNDS", "3"))
+    except ValueError:
+        max_tokens, target_tokens, summary_input, rounds = (
+            800_000,
+            100_000,
+            250_000,
+            3,
+        )
+    if max_tokens <= 0:
+        return None
+    return TokenBudgetSummarizationStrategy(
+        client=client,
+        max_tokens=max_tokens,
+        target_tokens=target_tokens,
+        max_summary_input_tokens=summary_input,
+        max_rounds=rounds,
+    )
 
 
 class AssistantPrompts:
@@ -272,4 +404,5 @@ class Assistant:
             ),
             tools=self.tools,
             default_options=OpenAIChatOptions(**options),
+            compaction_strategy=_context_compaction(self._client),
         )

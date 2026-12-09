@@ -1,10 +1,11 @@
 """Tests for the Assistant and conversation display helpers."""
 
 import os
+from unittest.mock import Mock
 
 import pytest
 
-from backend.assistant import Assistant
+from backend.assistant import Assistant, _context_compaction  # noqa: PLC2701
 from backend.conversation import ConversationHistory
 
 
@@ -303,3 +304,22 @@ def test_real_assistant_initialization(mock_assistant):
     assert mock_assistant.openai_client is not None
     assert mock_assistant.searcher is not None
     assert len(mock_assistant.tools) > 0
+
+
+def test_context_compaction_is_configurable(monkeypatch):
+    """Context summarization reads its token budgets from the environment."""
+    monkeypatch.setenv("ASSISTANT_CONTEXT_MAX_TOKENS", "800000")
+    monkeypatch.setenv("ASSISTANT_CONTEXT_TARGET_TOKENS", "100000")
+
+    strategy = _context_compaction(Mock())
+
+    assert strategy is not None
+    assert strategy.max_tokens == 800_000  # noqa: PLR2004
+    assert strategy.target_tokens == 100_000  # noqa: PLR2004
+
+
+def test_context_compaction_can_be_disabled(monkeypatch):
+    """A zero budget disables in-run summarization."""
+    monkeypatch.setenv("ASSISTANT_CONTEXT_MAX_TOKENS", "0")
+
+    assert _context_compaction(Mock()) is None

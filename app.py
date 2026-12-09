@@ -63,7 +63,13 @@ logging.getLogger("azure.core").setLevel(logging.WARNING)
 logging.getLogger("azure.storage").setLevel(logging.WARNING)
 logging.getLogger("azure.data.tables").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+# AG-UI logs one INFO line per streamed event and warns for every client
+# message it intentionally drops when snapshot persistence is active.
+logging.getLogger("agent_framework").setLevel(logging.WARNING)
+logging.getLogger("agent_framework_ag_ui._endpoint").setLevel(logging.WARNING)
+logging.getLogger("agent_framework_ag_ui._run_common").setLevel(logging.ERROR)
 logging.getLogger("backend.searching").setLevel(logging.INFO)
 logging.getLogger("backend.assistant_tools").setLevel(logging.INFO)
 logging.getLogger("backend.assistant").setLevel(logging.INFO)

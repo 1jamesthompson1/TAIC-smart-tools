@@ -534,6 +534,9 @@ def _conversation_record(entity: dict) -> dict:
         or snapshot_blob_name(username, conversation_id),
         "app_version": entity.get("app_version", ""),
         "db_version": entity.get("db_version", ""),
+        "last_run_status": entity.get("last_run_status", ""),
+        "last_error": entity.get("last_error", ""),
+        "last_error_at": entity.get("last_error_at", ""),
     }
 
 
@@ -662,6 +665,9 @@ class ConversationMetadataStore(_CachedTableStore):
             "app_version": version.get_display_version(),
             "db_version": db_version,
             "deleted": False,
+            "last_run_status": "ok",
+            "last_error": "",
+            "last_error_at": "",
         }
 
         # Upsert the entity. When the row already exists, require its ETag to
@@ -685,6 +691,52 @@ class ConversationMetadataStore(_CachedTableStore):
             return False
         self._invalidate_scan_cache()
 
+        return True
+
+    def record_run_error(
+        self,
+        username: str,
+        conversation_id: str,
+        error: str,
+    ) -> bool:
+        """Record the last failed assistant run on the conversation row.
+
+        Only existing, non-deleted conversations are annotated. The message is
+        truncated so the Table entity stays small.
+
+        Args:
+            username: Conversation owner.
+            conversation_id: Conversation ID.
+            error: Error message shown in the admin console.
+
+        Returns:
+            bool: True when the row was updated.
+        """
+        if version.logs_disabled():
+            return False
+        entity = self._get_entity(username, conversation_id)
+        if entity is None or entity.get("deleted"):
+            logger.warning(
+                "Cannot record run error for missing/deleted conversation %s/%s",
+                username,
+                conversation_id,
+            )
+            return False
+        now = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        entity["last_run_status"] = "error"
+        entity["last_error"] = str(error or "")[:1000]
+        entity["last_error_at"] = now
+        entity["last_updated"] = now
+        try:
+            self.table_client.update_entity(entity)
+        except HttpResponseError:
+            logger.exception(
+                "Error recording run error for conversation %s for user %s",
+                conversation_id,
+                username,
+            )
+            return False
+        self._invalidate_scan_cache()
         return True
 
     def get_user_conversations_metadata(self, username: str) -> list[dict]:

@@ -263,6 +263,9 @@ def dashboard_stats(  # noqa: PLR0914
         "searches_total": len(searches),
         "searches_7d": _count_since(searches, "search_timestamp", week_ago),
         "search_errors": sum(bool(row.get("has_error")) for row in searches),
+        "conversation_errors": sum(
+            row.get("last_run_status") == "error" for row in active_conversations
+        ),
         "top_users": sorted(
             top_users.items(),
             key=lambda item: (-item[1], item[0].casefold()),

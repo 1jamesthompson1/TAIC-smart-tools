@@ -95,6 +95,18 @@ export function ConversationDetailPage() {
         </a>
       </div>
 
+      {conversation.last_run_status === "error" && (
+        <div className="notice error-text" role="alert">
+          <strong>Last assistant run failed</strong>
+          {conversation.last_error_at && (
+            <span className="muted small"> · {conversation.last_error_at}</span>
+          )}
+          {conversation.last_error && (
+            <pre className="error-detail">{conversation.last_error}</pre>
+          )}
+        </div>
+      )}
+
       <details className="meta-details" open={!conversation.deleted}>
         <summary>
           <span>User <strong>{conversation.username}</strong></span>

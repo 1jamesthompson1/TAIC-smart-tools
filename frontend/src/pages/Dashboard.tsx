@@ -101,6 +101,11 @@ export function DashboardPage() {
           value={number(stats.searches_total)}
           hint={`${number(stats.searches_7d)} in 7 days · ${number(stats.search_errors)} with errors`}
         />
+        <Stat
+          label="Assistant runs in error"
+          value={number(stats.conversation_errors)}
+          hint="Conversations whose last assistant run failed"
+        />
       </div>
 
       <div className="grid2">

@@ -71,6 +71,7 @@ code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, m
 .badge.ok { background: var(--ok-bg); color: var(--ok); }
 .badge.error { background: var(--danger-bg); color: var(--danger); }
 .badge.deleted { color: #64748b; text-decoration: line-through; }
+.error-detail { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 18px; overflow: hidden; }
 .panel-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; margin-bottom: 12px; flex-wrap: wrap; }
 .panel-head h2 { margin: 0; }
@@ -197,6 +198,13 @@ textarea { width: 100%; resize: vertical; }
 .tool-preview { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .tool-status { color: var(--brand); font-size: 11px; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
 .tool-body { padding: 9px; display: flex; flex-direction: column; gap: 6px; }
+.tool-output-blocks { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.tool-table-wrap { overflow: auto; max-height: 40vh; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.tool-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.tool-table th, .tool-table td { text-align: left; vertical-align: top; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+.tool-table th { position: sticky; top: 0; background: #f1f5f9; font-weight: 600; white-space: nowrap; }
+.tool-table tr:last-child td { border-bottom: none; }
+.tool-table-wrap .muted { padding: 4px 8px; }
 .tool-label { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; margin-top: 4px; }
 .tool-body pre, .kql { margin: 0; background: #fff; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 34vh; font-size: 12px; }
 .kql { background: #0f172a; color: #e2e8f0; border-color: #0f172a; }

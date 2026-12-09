@@ -40,6 +40,7 @@ export interface DashboardStats {
   cost_30d: number;
   avg_cost_30d: number;
   conversations_with_usage: number;
+  conversation_errors: number;
   users_total: number;
   users_7d: number;
   users_30d: number;
@@ -61,6 +62,9 @@ export interface ConversationRow {
   deleted_at: string;
   app_version: string;
   db_version: string;
+  last_run_status?: string;
+  last_error?: string;
+  last_error_at?: string;
   trace_tokens?: number;
   trace_cost?: number | null;
   trace_turns?: number;

@@ -134,6 +134,13 @@ export function ConversationsPage() {
                   <td>
                     {row.deleted ? (
                       <span className="badge deleted">deleted</span>
+                    ) : row.last_run_status === "error" ? (
+                      <span
+                        className="badge error"
+                        title={row.last_error || "The last assistant run failed"}
+                      >
+                        error
+                      </span>
                     ) : (
                       <span className="badge ok">active</span>
                     )}

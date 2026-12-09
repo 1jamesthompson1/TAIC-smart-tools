@@ -37,6 +37,10 @@ class FakeTable:
         """Return the fixture metadata row."""
         return dict(self.entity)
 
+    def update_entity(self, entity):
+        """Replace the fixture metadata row."""
+        self.entity = dict(entity)
+
     def upsert_entity(self, *, entity, etag=None, match_condition=None):  # noqa: ARG002
         """Replace the fixture metadata row, optionally conditionally.
 
@@ -192,3 +196,31 @@ def test_create_or_update_refuses_a_concurrent_change():
         history=history,
     )
     assert table.upserts == 0
+
+
+def test_record_run_error_marks_the_conversation():
+    """A failed assistant run is stored on the metadata row."""
+    table = FakeTable()
+    store = ConversationMetadataStore(table, FakeBlobStore(SNAPSHOT))
+
+    assert store.record_run_error(
+        "user@example.com",
+        "conversation-1",
+        "ChatClientException: input exceeds the context window",
+    )
+    assert table.entity["last_run_status"] == "error"
+    assert "context window" in table.entity["last_error"]
+    assert table.entity["last_error_at"]
+
+
+def test_record_run_error_ignores_deleted_conversations():
+    """Deleted conversations are not annotated or resurrected."""
+    table = FakeTable(deleted=True)
+    store = ConversationMetadataStore(table, FakeBlobStore(SNAPSHOT))
+
+    assert not store.record_run_error(
+        "user@example.com",
+        "conversation-1",
+        "boom",
+    )
+    assert "last_run_status" not in table.entity

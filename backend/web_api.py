@@ -701,6 +701,24 @@ def mount_web_api(  # noqa: C901, PLR0915
                 len(user_texts),
             )
 
+        async def _record_run_error(self, error: BaseException, session) -> None:
+            """Persist a failed run so the admin console can surface it."""
+            scope = current_agui_scope()
+            metadata = getattr(session, "metadata", None) or {}
+            thread_id = str(metadata.get("ag_ui_thread_id") or "")
+            if not scope or not thread_id:
+                return
+            message = f"{type(error).__name__}: {error}"
+            try:
+                await asyncio.to_thread(
+                    self._conversation_store.record_run_error,
+                    scope,
+                    thread_id,
+                    message,
+                )
+            except Exception:
+                logger.exception("Could not record assistant run error")
+
         def run(self, messages=None, *, stream=False, session=None, **kwargs):
             """Run the underlying agent with the current user's tool runtime."""
             scope = current_agui_scope() or "unknown"
@@ -714,27 +732,35 @@ def mount_web_api(  # noqa: C901, PLR0915
             if not stream:
 
                 async def _run():
-                    with use_tool_runtime(runtime):
-                        result = await self._agent.run(
-                            messages,
-                            session=session,
-                            **kwargs,
-                        )
-                        await self._maybe_generate_title(messages, session)
-                        return result
+                    try:
+                        with use_tool_runtime(runtime):
+                            result = await self._agent.run(
+                                messages,
+                                session=session,
+                                **kwargs,
+                            )
+                            await self._maybe_generate_title(messages, session)
+                            return result
+                    except Exception as exc:
+                        await self._record_run_error(exc, session)
+                        raise
 
                 return _run()
 
             async def _stream():
-                with use_tool_runtime(runtime):
-                    async for update in self._agent.run(
-                        messages,
-                        stream=True,
-                        session=session,
-                        **kwargs,
-                    ):
-                        yield update
-                    await self._maybe_generate_title(messages, session)
+                try:
+                    with use_tool_runtime(runtime):
+                        async for update in self._agent.run(
+                            messages,
+                            stream=True,
+                            session=session,
+                            **kwargs,
+                        ):
+                            yield update
+                        await self._maybe_generate_title(messages, session)
+                except Exception as exc:
+                    await self._record_run_error(exc, session)
+                    raise
 
             return _stream()
 
