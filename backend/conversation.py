@@ -1,18 +1,15 @@
 """Conversation history data model and persistence adapters.
 
-The history is a plain sequence of chat entries. It deliberately has no Gradio
-or Agent Framework imports:
-
-- ``to_gradio`` adapts it to Gradio's Chatbot values.
-- ``to_model_items`` adapts it to the flattened Responses-style item list.
-- ``to_storage`` / ``from_storage`` use the canonical entry shape in Blob
-  JSON and still read legacy ``display``/``ai`` blobs.
+The history is a plain sequence of display entries with no Agent Framework or
+web-framework imports. ``to_storage`` / ``from_storage`` use the canonical
+entry shape in Blob JSON.
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 EntryKind = Literal["message", "reasoning", "tool", "activity"]
@@ -31,32 +28,10 @@ class ChatEntry:
     display_suffix: str | None = None
     kind: EntryKind = "message"
 
-    def to_gradio(self) -> dict[str, Any]:
-        """Convert the entry to a Gradio ChatMessage-compatible dict.
-
-        Returns:
-            dict[str, Any]: Gradio message dict.
-        """
-        content = self.content
-        if self.display_suffix:
-            content = (
-                f"{content}\n\n{self.display_suffix}"
-                if content
-                else self.display_suffix
-            )
-        message: dict[str, Any] = {
-            "role": self.role,
-            "content": content,
-        }
-        if self.metadata is not None:
-            message["metadata"] = self.metadata
-        return message
-
     def to_storage(self) -> dict[str, Any]:
         """Serialise the canonical entry format.
 
-        The same fields are used in memory and in Blob JSON. Legacy
-        ``display``/``ai`` blobs are still accepted by :meth:`from_storage`.
+        The same fields are used in memory and in Blob JSON.
 
         Returns:
             dict[str, Any]: JSON-serialisable entry.
@@ -71,12 +46,11 @@ class ChatEntry:
         }
 
     @classmethod
-    def from_storage(cls, data: dict[str, Any]) -> ChatEntry:  # noqa: C901
-        """Build an entry from current or legacy ``display``/``ai`` data.
+    def from_storage(cls, data: dict[str, Any]) -> ChatEntry:
+        """Build an entry from persisted canonical data.
 
-        Pre-0.3 flat entries (role/content only) are no longer supported. A
-        canonical entry must include ``model_items`` so a missing key cannot be
-        mistaken for the old format.
+        Pre-0.3 flat entries (role/content only) are not supported. A canonical
+        entry must include ``model_items``.
 
         Args:
             data: One persisted message.
@@ -92,77 +66,37 @@ class ChatEntry:
             msg = f"Conversation message must be a dict, got {type(data).__name__}"
             raise TypeError(msg)
 
-        if "display" not in data:
-            if "model_items" not in data:
-                msg = (
-                    "Unsupported pre-0.3 conversation entry: expected "
-                    "'model_items' or legacy 'display'/'ai' fields"
-                )
-                raise ValueError(msg)
-            role = data.get("role")
-            content = data.get("content")
-            if role is None or content is None:
-                msg = "Conversation message must have role and content"
-                raise ValueError(msg)
-            model_items = data.get("model_items")
-            if not isinstance(model_items, list):
-                msg = "Conversation message 'model_items' must be a list"
-                raise TypeError(msg)
-            metadata = _normalise_metadata(data.get("metadata"))
-            cleaned_items = [item for item in model_items if isinstance(item, dict)]
-            return cls(
-                role=str(role),
-                content=str(content),
-                metadata=metadata,
-                model_items=cleaned_items,
-                display_suffix=_optional_string(data.get("display_suffix")),
-                kind=_entry_kind(
-                    data.get("kind"),
-                    metadata=metadata,
-                    content=str(content),
-                    model_items=cleaned_items,
-                ),
-            )
-
-        display = data.get("display")
-        if not isinstance(display, dict):
-            msg = "Conversation message 'display' must be a dict"
-            raise TypeError(msg)
-        role = display.get("role")
-        content = display.get("content")
-        if role is None or content is None:
-            msg = "Conversation message 'display' must have role and content"
+        if "model_items" not in data:
+            msg = "Conversation entry must include 'model_items'"
             raise ValueError(msg)
-
-        model_items: list[dict[str, Any]] = []
-        ai = data.get("ai")
-        if isinstance(ai, list):
-            model_items = [item for item in ai if isinstance(item, dict)]
-        elif isinstance(ai, dict):
-            if ai.get("type") in {"function_call", "function_call_output"}:
-                model_items = [ai]
-        elif ai is not None:
-            msg = "Conversation message 'ai' must be a dict or list"
+        role = data.get("role")
+        content = data.get("content")
+        if role is None or content is None:
+            msg = "Conversation message must have role and content"
+            raise ValueError(msg)
+        model_items = data.get("model_items")
+        if not isinstance(model_items, list):
+            msg = "Conversation message 'model_items' must be a list"
             raise TypeError(msg)
-
-        metadata = _normalise_metadata(display.get("metadata"))
+        metadata = _normalise_metadata(data.get("metadata"))
+        cleaned_items = [item for item in model_items if isinstance(item, dict)]
         return cls(
             role=str(role),
             content=str(content),
             metadata=metadata,
-            model_items=model_items,
-            display_suffix=_optional_string(display.get("display_suffix")),
+            model_items=cleaned_items,
+            display_suffix=_optional_string(data.get("display_suffix")),
             kind=_entry_kind(
-                display.get("kind") or data.get("kind"),
+                data.get("kind"),
                 metadata=metadata,
                 content=str(content),
-                model_items=model_items,
+                model_items=cleaned_items,
             ),
         )
 
 
 def _normalise_metadata(metadata: Any) -> dict[str, Any] | None:
-    """Normalise legacy string metadata to a Gradio metadata dict.
+    """Normalise legacy string metadata to a display metadata dict.
 
     Args:
         metadata: Stored metadata.
@@ -187,6 +121,47 @@ def _optional_string(value: Any) -> str | None:
         str | None: String value, or None for empty/non-string input.
     """
     return str(value) if value is not None else None
+
+
+def parse_stored_timestamp(value: Any) -> datetime | None:
+    """Parse a stored timestamp into an aware UTC datetime.
+
+    Table Storage rows written by older versions can have missing or malformed
+    timestamps. A bad row should sort to the bottom, not break the caller.
+
+    Args:
+        value: Datetime or timestamp string.
+
+    Returns:
+        datetime | None: Aware UTC datetime, or None when the value is invalid.
+    """
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:  # noqa: PERF203 - a few known formats only
+            continue
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def timestamp_sort_key(value: Any) -> datetime:
+    """Return a sortable UTC datetime for a possibly malformed stored value.
+
+    Args:
+        value: Stored timestamp.
+
+    Returns:
+        datetime: Parsed timestamp, or the minimum datetime when invalid.
+    """
+    return parse_stored_timestamp(value) or datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _entry_kind(
@@ -327,22 +302,6 @@ class ConversationHistory:
                 kind="message",
             ),
         )
-
-    def set_completion_time(self, seconds: float) -> None:
-        """Add the turn duration to the final assistant message.
-
-        Args:
-            seconds: Elapsed turn time in seconds.
-        """
-        elapsed = max(0.0, seconds)
-        for entry in reversed(self.entries):
-            if (
-                entry.role == "assistant"
-                and entry.kind == "message"
-                and entry.metadata is None
-            ):
-                entry.display_suffix = f"⏱️ Completed in {elapsed:.1f}s"
-                return
 
     def begin_turn(self) -> None:
         """Reset per-turn display state before streaming a response."""
@@ -581,76 +540,6 @@ class ConversationHistory:
                 and metadata.get("status") == "pending"
             ):
                 metadata["status"] = "done"
-
-    def undo(self, index: int) -> str:
-        """Remove all entries after a user message.
-
-        Args:
-            index: Index of the user message to revert to.
-
-        Returns:
-            str: Content of that user message.
-
-        Raises:
-            ValueError: If the index is invalid or not a user message.
-        """
-        if index < 0 or index >= len(self.entries):
-            msg = f"Index out of range for undo: {index}"
-            raise ValueError(msg)
-        entry = self.entries[index]
-        if entry.role != "user":
-            msg = "Can only undo to user messages"
-            raise ValueError(msg)
-        del self.entries[index:]
-        return entry.content
-
-    def edit(self, index: int, new_content: str) -> None:
-        """Edit a user message and discard later entries.
-
-        Args:
-            index: Index of the user message.
-            new_content: Replacement text.
-
-        Raises:
-            ValueError: If the index is invalid or not a user message.
-        """
-        if index < 0 or index >= len(self.entries):
-            msg = f"Index out of range for edit: {index}"
-            raise ValueError(msg)
-        entry = self.entries[index]
-        if entry.role != "user":
-            msg = "Can only edit user messages"
-            raise ValueError(msg)
-        entry.content = new_content
-        del self.entries[index + 1 :]
-
-    def to_gradio(self) -> list[dict[str, Any]]:
-        """Convert to Gradio Chatbot messages.
-
-        Returns:
-            list[dict[str, Any]]: Gradio message dicts.
-        """
-        return [entry.to_gradio() for entry in self.entries]
-
-    def to_model_items(self) -> list[dict[str, Any]]:
-        """Flatten to Responses-style model input items.
-
-        Returns:
-            list[dict[str, Any]]: Flattened model items.
-        """
-        items: list[dict[str, Any]] = []
-        for entry in self.entries:
-            metadata = entry.metadata or {}
-            if entry.kind in {"activity", "reasoning"}:
-                continue
-            if str(metadata.get("title", "")).startswith("🧠"):
-                # Legacy reasoning cards did not store a kind.
-                continue
-            if entry.model_items:
-                items.extend(entry.model_items)
-            else:
-                items.append({"role": entry.role, "content": entry.content})
-        return items
 
     def to_storage(self) -> list[dict[str, Any]]:
         """Convert to the persisted Blob JSON shape.

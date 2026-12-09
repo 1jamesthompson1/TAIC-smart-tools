@@ -2,7 +2,6 @@
 
 import os
 import tempfile
-import warnings
 from unittest.mock import Mock, patch
 
 import dotenv
@@ -17,27 +16,44 @@ os.environ["NO_LOGIN"] = "false"
 os.environ["NO_LOGS"] = "false"
 # Keep test runs from exporting traces to Application Insights.
 os.environ.setdefault("OTEL_SDK_DISABLED", "true")
+os.environ.setdefault("STARTUP_RETRY_ATTEMPTS", "1")
 dotenv.load_dotenv(override=False)  # Load .env only for values not already set
 
-# The test environment must point at test-only storage. Warn loudly if the
-# configured containers/tables are not prefixed with "test": app.py performs
-# real storage I/O at import, so a production configuration would let the test
-# run read or write production data.
-for _var in (
+# Defaults for mock/unit test mode. Real .env values take precedence.
+os.environ.setdefault("AZURE_STORAGE_ACCOUNT_NAME", "teststorage")
+os.environ.setdefault("KNOWLEDGE_SEARCH_LOGS_TABLE_NAME", "testknowledgesearchlogs")
+os.environ.setdefault("CONVERSATION_METADATA_TABLE_NAME", "testconversationmetadata")
+os.environ.setdefault("CONVERSATION_CONTAINER_NAME", "testconversations")
+os.environ.setdefault("KNOWLEDGE_SEARCH_CONTAINER_NAME", "testknowledgesearchlogs")
+os.environ.setdefault("VECTORDB_PATH", tempfile.mkdtemp(prefix="taic-test-vectordb-"))
+os.environ.setdefault("VECTORDB_TABLE_NAME", "testtable")
+os.environ.setdefault("AZURE_OPENAI_ENDPOINT", "https://test.openai.azure.com/")
+os.environ.setdefault("OPENAI_MODEL", "test-model")
+
+# The test environment must point at test-only storage. app.py performs real
+# storage I/O at import, so refuse to collect/run tests against resources that
+# are not explicitly test-prefixed. This prevents a local .env that points at
+# production (or any non-test) containers/tables from reading or writing real
+# data during a test run.
+_TEST_PREFIXED_VARS = (
     "CONVERSATION_CONTAINER_NAME",
     "KNOWLEDGE_SEARCH_CONTAINER_NAME",
     "CONVERSATION_METADATA_TABLE_NAME",
     "KNOWLEDGE_SEARCH_LOGS_TABLE_NAME",
-):
-    _value = os.getenv(_var)
-    if _value and not _value.lower().startswith("test"):
-        warnings.warn(
-            f"{_var}={_value!r} does not start with 'test'. Tests perform real "
-            "storage operations and may read or write production data. Point "
-            "the test environment at test-prefixed containers/tables.",
-            UserWarning,
-            stacklevel=1,
-        )
+)
+_non_test_resources = [
+    (name, os.getenv(name, ""))
+    for name in _TEST_PREFIXED_VARS
+    if not os.getenv(name, "").lower().startswith("test")
+]
+if _non_test_resources:
+    details = ", ".join(f"{name}={value!r}" for name, value in _non_test_resources)
+    msg = (
+        "Refusing to run tests against non-test storage resources: "
+        f"{details}. Every test resource name must start with 'test'. Point "
+        "your .env or shell environment at test-prefixed containers and tables."
+    )
+    raise RuntimeError(msg)
 
 from app import app as fastapi_app  # noqa: E402
 from backend import searching  # noqa: E402

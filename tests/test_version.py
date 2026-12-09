@@ -8,61 +8,6 @@ import pytest
 from backend import version as version_module
 
 
-class TestIsCompatible:
-    """Tests for version compatibility checking."""
-
-    @staticmethod
-    def test_no_version_is_incompatible():
-        """Test that an empty stored version is incompatible."""
-        is_compatible, message = version_module.is_compatible("", "0.8.1")
-        assert not is_compatible
-        assert "No version information" in message
-
-    @staticmethod
-    def test_identical_version_is_compatible():
-        """Test that identical versions are compatible with no message."""
-        is_compatible, message = version_module.is_compatible("0.8.1", "0.8.1")
-        assert is_compatible
-        assert not message
-
-    @staticmethod
-    def test_major_difference_is_incompatible():
-        """Test that major version differences are incompatible."""
-        is_compatible, message = version_module.is_compatible("1.0.0", "0.8.1")
-        assert not is_compatible
-        assert "Incompatible version" in message
-
-    @staticmethod
-    def test_minor_difference_warns():
-        """Test that minor version differences warn but are compatible."""
-        is_compatible, message = version_module.is_compatible("0.7.0", "0.8.1")
-        assert is_compatible
-        assert "Version difference detected" in message
-
-    @staticmethod
-    def test_patch_difference_warns():
-        """Test that patch version differences warn but are compatible."""
-        is_compatible, message = version_module.is_compatible("0.8.0", "0.8.1")
-        assert is_compatible
-        assert "Version difference detected" in message
-
-    @staticmethod
-    @pytest.mark.parametrize(
-        "weird_version",
-        [
-            "clean-up-vector-db-download-path-9f3ab12c",
-            "main-abc12345",
-            "unknown-unknown",
-            "0.8.1-rc1",
-        ],
-    )
-    def test_weird_version_always_warns(weird_version):
-        """Test that non-semver stored versions always warn."""
-        is_compatible, message = version_module.is_compatible(weird_version, "0.8.1")
-        assert is_compatible
-        assert "Weird version detected" in message
-
-
 class TestGetDisplayVersion:
     """Tests for the user-facing version string."""
 
@@ -108,8 +53,8 @@ class TestGetDisplayVersion:
             assert version_module.get_display_version() == "unknown-unknown"
 
 
-class TestGetEnvironmentName:
-    """Tests for the trace deployment environment name."""
+class TestGetEnvironment:
+    """Tests for the deployment environment name."""
 
     @staticmethod
     @pytest.mark.parametrize(
@@ -125,27 +70,7 @@ class TestGetEnvironmentName:
     def test_environment_name(environment, expected):
         """Test APP_ENV detection and fail-safe production fallback."""
         with patch.dict(os.environ, environment, clear=True):
-            assert version_module.get_environment_name() == expected
-
-
-class TestIsValidSemver:
-    """Tests for the semver format check."""
-
-    @staticmethod
-    @pytest.mark.parametrize(
-        ("version", "expected"),
-        [
-            ("0.8.1", True),
-            ("1.2.3", True),
-            ("feature-branch-9f3ab12c", False),
-            ("0.8.1-rc1", False),
-            ("0.8", False),
-            ("", False),
-        ],
-    )
-    def test_is_valid_semver(version, expected):
-        """Test semver detection."""
-        assert version_module.is_valid_semver(version) is expected
+            assert version_module.get_environment() == expected
 
 
 class TestEnvironmentClassification:
@@ -172,12 +97,22 @@ class TestEnvironmentClassification:
     @staticmethod
     @pytest.mark.parametrize(
         "value",
-        ["local", "dev", "development", "beta", "test", "testing", "ci"],
+        ["local", "test", "testing", "ci"],
     )
     def test_non_production_environments(value):
-        """Only explicit development environments are non-production."""
+        """Only local and explicit test environments are non-production."""
         with patch.dict(os.environ, {"APP_ENV": value}, clear=True):
             assert version_module.is_production() is False
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "value",
+        ["dev", "beta", "staging", "production"],
+    )
+    def test_deployed_environments_use_production_safeguards(value):
+        """Every deployed environment is production-like."""
+        with patch.dict(os.environ, {"APP_ENV": value}, clear=True):
+            assert version_module.is_production() is True
 
     @staticmethod
     def test_other_environment_variables_are_ignored():
@@ -199,3 +134,62 @@ class TestEnvironmentClassification:
         """Values are trimmed and lower-cased."""
         with patch.dict(os.environ, {"APP_ENV": "  BETA  "}, clear=True):
             assert version_module.get_environment() == "beta"
+
+
+class TestValidateEnvironment:
+    """Tests for strict startup environment validation."""
+
+    @staticmethod
+    def test_missing_app_env_is_rejected():
+        """APP_ENV is required; there is no implicit fallback at startup."""
+        with patch.dict(os.environ, {}, clear=True):
+            assert version_module.get_declared_environment() is None
+            with pytest.raises(RuntimeError, match="APP_ENV"):
+                version_module.validate_environment()
+
+    @staticmethod
+    @pytest.mark.parametrize("value", ["unknown", "prod", "development"])
+    def test_unrecognised_app_env_is_rejected(value):
+        """Unrecognised APP_ENV values fail fast."""
+        with (
+            patch.dict(os.environ, {"APP_ENV": value}, clear=True),
+            pytest.raises(RuntimeError, match="Unrecognised APP_ENV"),
+        ):
+            version_module.validate_environment()
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "value",
+        ["local", "test", "testing", "ci", "dev", "beta", "staging", "production"],
+    )
+    def test_recognised_environments_are_accepted_off_azure(value):
+        """Every documented value is accepted when not hosted on Azure."""
+        with patch.dict(os.environ, {"APP_ENV": value}, clear=True):
+            assert version_module.validate_environment() == value
+
+    @staticmethod
+    @pytest.mark.parametrize("value", ["local", "test", "ci"])
+    def test_local_environments_are_rejected_on_azure(value):
+        """Local/test environments must not run on Azure hosting."""
+        with (
+            patch.dict(
+                os.environ,
+                {"APP_ENV": value, "WEBSITE_SITE_NAME": "taic-app"},
+                clear=True,
+            ),
+            pytest.raises(RuntimeError, match="Azure"),
+        ):
+            version_module.validate_environment()
+
+    @staticmethod
+    def test_deployed_environment_is_allowed_on_azure():
+        """A deployed environment is allowed on Azure."""
+        with patch.dict(
+            os.environ,
+            {
+                "APP_ENV": "beta",
+                "WEBSITE_SITE_NAME": "taic-app",
+            },
+            clear=True,
+        ):
+            assert version_module.validate_environment() == "beta"

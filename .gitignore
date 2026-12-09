@@ -16,11 +16,16 @@ coverage.xml
 # IDE files
 .vscode/
 
-# MkDocs build output
+# Documentation build output
 site/
+.cache/
 # Frontend build output
 frontend/node_modules/
 frontend/dist/
 
 # TypeScript build info
 frontend/*.tsbuildinfo
+
+# Playwright artifacts
+frontend/playwright-report/
+frontend/test-results/

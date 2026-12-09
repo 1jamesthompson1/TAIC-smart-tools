@@ -1,10 +1,28 @@
-# Assistant
+# Assistant and Tools
 
-The Assistant module provides the core AI conversation functionality.
+The assistant modules build the Agent Framework agent, define the tools it can
+call, generate conversation titles, and perform local result analysis.
+
+## `backend.assistant`
 
 ::: backend.assistant
     options:
-      show_root_heading: true
-      show_source: true
       heading_level: 2
-      summary: true
+
+## `backend.assistant_tools`
+
+::: backend.assistant_tools
+    options:
+      heading_level: 2
+
+## `backend.conversation_titles`
+
+::: backend.conversation_titles
+    options:
+      heading_level: 2
+
+## `backend.result_analysis`
+
+::: backend.result_analysis
+    options:
+      heading_level: 2

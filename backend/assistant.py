@@ -5,23 +5,14 @@ Contains the Assistant and AssistantPrompts classes.
 
 import logging
 import os
-from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
 
-from agent_framework import FunctionInvocationConfiguration
-from agent_framework.openai import OpenAIChatClient
+from agent_framework import Agent, FunctionInvocationConfiguration
+from agent_framework.openai import OpenAIChatClient, OpenAIChatOptions
 from rich import print as rich_print
 
-from .assistant_tools import (
-    TOOLS,
-    SkillReader,
-    ToolRuntime,
-    reset_tool_runtime,
-    set_tool_runtime,
-)
-from .assistant_turn import AssistantTurn
+from .assistant_tools import TOOLS, SkillReader
 from .azure_ai import get_credential, get_openai_client, setup_observability
-from .conversation import ConversationHistory
 
 logger = logging.getLogger(__name__)
 
@@ -56,15 +47,6 @@ class AssistantPrompts:
 
     Note: All methods are static since they don't require instance state.
     """
-
-    @staticmethod
-    def conversation_title():
-        """Returns AI prompt to generate a short title that summarises the topic of the conversation."""
-        return """
-You are part of a chatbot assistant at the Transport Accident Investigation Commission. You help users add titles to their conversation. You will receive the conversation and you are to respond with a 5 word summary of the conversation.
-Provide a title that will best help the user recall what the conversation was.
-Just respond with the title and nothing else.
-        """
 
     @staticmethod
     def delegate_system_prompt() -> str:
@@ -262,153 +244,32 @@ class Assistant:
         logger.info("Chatbot created: tools=%s", [tool.__name__ for tool in self.tools])
         rich_print("[bold]Chatbot created[/bold]")
 
-    def provide_conversation_title(
-        self,
-        history: list | None = None,
-        conversation_context_length: int = 5,
-    ) -> str:
-        """Read the conversation history and provide a short title for the conversation.
+    def build_agent(self, instructions: str | None = None) -> Agent:
+        """Build the long-lived MAF agent used by the AG-UI endpoint.
 
         Args:
-            history: History of the conversation (default: None).
-            conversation_context_length: int representing the length of the conversation history to summarise.
+            instructions: Optional system instructions. Defaults to the current
+                assistant system prompt and dataset metadata.
 
         Returns:
-            Short title that summarises the conversation as a str.
-
-        Raises:
-            ValueError: If history in empty
+            Agent: Configured Agent Framework agent.
         """
-        if history is None:
-            history = []
-        if history == []:
-            msg = "history is empty"
-            raise ValueError(msg)
-
-        # Clear history to only include the last 5 user or assistant messages, no system messages or tool calls
-        msg = [
-            entry.role + ": " + entry.content
-            for entry in history
-            if entry.role in {"user", "assistant"} and entry.metadata is None
-        ]
-
-        if len(msg) > conversation_context_length:
-            msg = msg[-conversation_context_length:]
-
-        title = (
-            self.openai_client.responses.create(
-                model=self.model,
-                instructions=AssistantPrompts.conversation_title(),
-                input=f"Here is the last {conversation_context_length} messages from the conversation history: {msg}. Can you please provide a title to help?",
-                store=False,
-            ).output_text
-        ).strip()
-
-        # If for some reason the AI returns a long title, truncates it
-        max_len = 100
-        if len(title) > max_len:
-            title = title[: max_len - 3] + "..."
-
-        return title
-
-    @staticmethod
-    def _validate_history(history: ConversationHistory, username: str | None) -> None:
-        """Validate the conversation history before running a turn.
-
-        Args:
-            history: Conversation history to validate.
-            username: Active user for log correlation.
-
-        Raises:
-            TypeError: If history is not a ConversationHistory.
-            ValueError: If history is empty.
-        """
-        if not isinstance(history, ConversationHistory):
-            logger.error(
-                "run_turn called with wrong history type: %s user=%s",
-                type(history),
-                username or "<none>",
-            )
-            msg = "history must be a ConversationHistory instance"
-            raise TypeError(msg)
-        if len(history) == 0:
-            logger.error(
-                "run_turn called with empty history user=%s",
-                username or "<none>",
-            )
-            msg = "history is empty"
-            raise ValueError(msg)
-
-    async def run_turn(
-        self,
-        history: ConversationHistory,
-        username: str | None = None,
-        conversation_id: str | None = None,
-    ) -> AsyncGenerator[ConversationHistory, None]:
-        """Run one assistant turn and yield the updated history.
-
-        Args:
-            history: Conversation history containing the user's latest message.
-            username: Active user for log correlation and tool context.
-            conversation_id: Conversation identifier for trace grouping.
-
-        Yields:
-            ConversationHistory: Updated conversation history.
-        """
-        self._validate_history(history, username)
-
-        user_msg = history[-1].content if history else "<empty>"
-        logger.info(
-            "Processing user input: %r (history_len=%d) user=%s",
-            user_msg[:200],
-            len(history),
-            username or "<none>",
-        )
-
-        turn = AssistantTurn(
+        options: dict[str, object] = {
+            "store": False,
+            "allow_multiple_tool_calls": True,
+        }
+        effort = (self.reasoning_effort or "").strip().lower()
+        if effort and effort not in {"off", "none", "disabled"}:
+            options["reasoning"] = {"effort": effort, "summary": "auto"}
+        return Agent(
             client=self._client,
-            tools=self.tools,
-            agent_id=self.agent_id,
-            model=self.model,
-            instructions=AssistantPrompts.system_prompt(
-                rows=self.searcher.row_count,
+            name="TAIC assistant",
+            id=self.agent_id,
+            instructions=instructions
+            or AssistantPrompts.system_prompt(
+                rows=self.searcher.all_document_types_table.count_rows(),
                 last_updated=self.searcher.last_updated,
             ),
-            history=history,
-            conversation_id=conversation_id,
-            username=username,
-            reasoning_effort=self.reasoning_effort,
+            tools=self.tools,
+            default_options=OpenAIChatOptions(**options),
         )
-        runtime = ToolRuntime(
-            searcher=self.searcher,
-            username=username,
-            conversation_id=conversation_id,
-            analysis_client=self.openai_client,
-            analysis_model=self.model,
-            delegate_system_prompt=AssistantPrompts.delegate_system_prompt(),
-        )
-        token = set_tool_runtime(runtime)
-        try:
-            async for updated in turn.run():
-                yield updated
-        finally:
-            reset_tool_runtime(token)
-
-    async def process_input(
-        self,
-        history: ConversationHistory,
-        username: str | None = None,
-        conversation_id: str | None = None,
-    ) -> AsyncGenerator[tuple[ConversationHistory, list[dict]], None]:
-        """Run a turn and adapt the history for Gradio.
-
-        Args:
-            history: Conversation history containing the user's latest message.
-            username: Active user for log correlation and tool context.
-            conversation_id: Conversation identifier for trace grouping.
-
-        Yields:
-            tuple: (updated_history, Gradio-formatted history).
-        """
-        async for _ in self.run_turn(history, username, conversation_id):
-            yield history, history.to_gradio()

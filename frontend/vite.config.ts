@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 const backend = process.env.VITE_API_TARGET ?? "http://localhost:7860";
 
 export default defineConfig({
-  base: "/admin/",
+  base: "/",
   plugins: [react()],
   server: {
     port: 5173,
@@ -13,6 +13,7 @@ export default defineConfig({
       "/login": backend,
       "/logout": backend,
       "/auth": backend,
+      "/documentation": backend,
     },
   },
 });

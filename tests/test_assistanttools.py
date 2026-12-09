@@ -520,7 +520,7 @@ def test_skill_reader_confined_to_skills_dir(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(
-    not os.getenv("TEST_USE_REAL_SERVICES"),
+    os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
     reason="Requires real services",
 )
 def test_tool_execution_search(mock_searcher):
@@ -586,6 +586,22 @@ def test_delegate_analysis_runs_plain_function():
     call = client.responses.create.call_args.kwargs
     assert "TAIC smart tools" in call["input"]
     assert call["instructions"] == "You are a delegated TAIC analyst."
+
+
+def test_delegate_analysis_rejects_too_many_tool_calls():
+    """Delegation refuses more than the configured tool-call limit."""
+    calls = [
+        ToolCallInput(
+            name="documentation",
+            arguments={"documents": ["readme"]},
+        )
+        for _ in range(assistant_tools.MAX_DELEGATED_TOOL_CALLS + 1)
+    ]
+
+    result = delegate_analysis(tool_calls=calls, instruction="Summarize")
+
+    assert "Too many tool calls" in result
+    assert str(assistant_tools.MAX_DELEGATED_TOOL_CALLS) in result
 
 
 def test_delegate_analysis_traces_agent_tool_and_chat_spans(monkeypatch):

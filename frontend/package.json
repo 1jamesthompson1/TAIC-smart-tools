@@ -1,23 +1,38 @@
 {
-  "name": "taic-admin",
+  "name": "taic-smart-tools",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:e2e": "playwright test",
+    "docs:api": "typedoc"
   },
   "dependencies": {
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "react-router-dom": "^7.6.2"
+    "@ag-ui/client": "^1.0.5",
+    "@assistant-ui/core": "^0.3.38",
+    "@assistant-ui/react": "^0.15.38",
+    "@assistant-ui/react-ag-ui": "^0.1.13",
+    "@assistant-ui/store": "^0.3.25",
+    "@assistant-ui/tap": "^0.9.27",
+    "lucide-react": "^0.468.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "react-router-dom": "^7.6.2",
+    "remark-gfm": "^4.0.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@types/node": "^26.6.11",
-    "@types/react": "^19.1.6",
-    "@types/react-dom": "^19.1.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^4.5.1",
+    "typedoc": "^0.28.20",
+    "typedoc-plugin-markdown": "^4.14.1",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
   }

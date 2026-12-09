@@ -1,11 +1,26 @@
-export interface AdminSession {
-  admin: string;
+/**
+ * Shared API response and transcript types for the TAIC SPA.
+ *
+ * Backend JSON payloads are represented here so pages and components can be
+ * typed without importing backend code.
+ *
+ * @module
+ */
+
+/** Session metadata returned by `/api/session`. */
+export interface AppSession {
+  username: string;
+  display_name: string;
+  is_admin: boolean;
   csrf_token: string;
   app_version: string;
+  db_version: number | string;
+  data_last_updated: string;
   environment: string;
-  trace_days: number;
+  dev_mode: boolean;
 }
 
+/** Aggregate dashboard counters returned by `/api/admin/overview`. */
 export interface DashboardStats {
   conversations_total: number;
   conversations_active: number;
@@ -34,6 +49,7 @@ export interface DashboardStats {
   top_users: [string, number][];
 }
 
+/** One conversation metadata row in the admin console. */
 export interface ConversationRow {
   username: string;
   id: string;
@@ -50,6 +66,7 @@ export interface ConversationRow {
   trace_turns?: number;
 }
 
+/** One knowledge-search metadata row in the admin console. */
 export interface SearchRow {
   username: string;
   search_id: string;
@@ -65,7 +82,7 @@ export interface SearchRow {
   app_version: string;
 }
 
-
+/** One reasoning or tool-call step inside an activity block. */
 export interface ActivityStep {
   kind: "reasoning" | "tool";
   title: string;
@@ -77,6 +94,7 @@ export interface ActivityStep {
   status: string;
 }
 
+/** A collapsible group of reasoning and tool-call steps. */
 export interface ActivityItem {
   kind: "activity";
   steps: ActivityStep[];
@@ -86,6 +104,7 @@ export interface ActivityItem {
   pending: boolean;
 }
 
+/** A user or assistant message in a stored conversation transcript. */
 export interface MessageItem {
   kind: "message";
   role: string;
@@ -94,8 +113,10 @@ export interface MessageItem {
   title: string;
 }
 
+/** One entry in a conversation transcript. */
 export type TranscriptItem = ActivityItem | MessageItem;
 
+/** Token usage and list-price cost summary for a conversation. */
 export interface CostSummary {
   available: boolean;
   reason: string;
@@ -122,6 +143,7 @@ export interface CostSummary {
   note: string;
 }
 
+/** Token and cost details for one trace turn. */
 export interface TraceRow {
   trace_id: string;
   span_id: string;
@@ -137,6 +159,7 @@ export interface TraceRow {
   cost_usd: number | null;
 }
 
+/** Full admin conversation detail payload. */
 export interface ConversationDetail {
   conversation: ConversationRow & {
     created_at_nzt: string;
@@ -161,6 +184,7 @@ export interface ConversationDetail {
   nzd_per_usd: number;
 }
 
+/** Generic paginated API response. */
 export interface Paginated<T> {
   rows: T[];
   total: number;
@@ -168,4 +192,58 @@ export interface Paginated<T> {
   pages: number;
   trace_error?: string;
   nzd_per_usd?: number;
+}
+
+/** Conversation metadata shown in the chat sidebar. */
+export interface ChatConversationMeta {
+  id: string;
+  conversation_title: string;
+  created_at: string;
+  last_updated: string;
+  message_count: number;
+  user_message_count?: number;
+  app_version?: string;
+}
+
+/** Response from `/api/search`. */
+export interface SearchResponse {
+  search_id: string;
+  results: SearchResultRow[];
+  message: string;
+  total_results: number;
+  relevant_results: number;
+}
+
+/** One knowledge-search result row. */
+export interface SearchResultRow {
+  relevance?: number;
+  document?: string;
+  document_id?: string;
+  report_id?: string;
+  agency_id?: string;
+  year?: number;
+  mode?: string;
+  agency?: string;
+  url?: string;
+  document_type?: string;
+  location?: string | null;
+  occurrence_date?: string | null;
+  occurrence_type?: string | null;
+  fatalities?: number;
+  injuries?: number;
+  [key: string]: unknown;
+}
+
+/** Saved knowledge-search history entry. */
+export interface SavedSearch {
+  search_id: string;
+  query: string;
+  search_type: string;
+  total_results: number;
+  relevant_results: number;
+  has_error: boolean;
+  error_message?: string;
+  search_timestamp: string;
+  created_at?: string;
+  app_version?: string;
 }

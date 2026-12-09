@@ -1,9 +1,16 @@
+/**
+ * Admin conversation browser with filters and pagination.
+ *
+ * @module
+ */
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { apiFetch } from "../api";
+import { Loading } from "../components/Spinner";
 import { moneyNZD, number, text } from "../format";
 import type { ConversationRow, Paginated } from "../types";
 
+/** Render the filterable, paginated admin conversation list. */
 export function ConversationsPage() {
   const [params, setParams] = useSearchParams();
   const [data, setData] = useState<Paginated<ConversationRow> | null>(null);
@@ -113,7 +120,7 @@ export function ConversationsPage() {
               {data.rows.map((row) => (
                 <tr key={`${row.username}/${row.id}`}>
                   <td>
-                    <Link to={`/conversations/${encodeURIComponent(row.username)}/${encodeURIComponent(row.id)}`}>
+                    <Link to={`/admin/conversations/${encodeURIComponent(row.username)}/${encodeURIComponent(row.id)}`}>
                       {text(row.conversation_title || "Untitled Conversation")}
                     </Link>
                     <div className="mono muted small">{row.id}</div>
@@ -132,7 +139,7 @@ export function ConversationsPage() {
                     )}
                   </td>
                   <td>
-                    <Link to={`/conversations/${encodeURIComponent(row.username)}/${encodeURIComponent(row.id)}`}>
+                    <Link to={`/admin/conversations/${encodeURIComponent(row.username)}/${encodeURIComponent(row.id)}`}>
                       View →
                     </Link>
                   </td>
@@ -143,7 +150,7 @@ export function ConversationsPage() {
         ) : data ? (
           <div className="empty">No conversations match these filters.</div>
         ) : (
-          <div className="empty">Loading conversations…</div>
+          <Loading label="Loading conversations…" />
         )}
         {data && data.pages > 1 && (
           <div className="pager">

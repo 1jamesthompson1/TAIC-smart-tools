@@ -7,9 +7,9 @@ import contextvars
 import logging
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
-from typing import ClassVar, Literal, NamedTuple
+from dataclasses import asdict, dataclass, field
+from dataclasses import replace as dataclass_replace
+from typing import Any, ClassVar, Literal
 
 # Context var so embedding logs can include user even though LanceDB calls
 # generate_embeddings without explicit user param.
@@ -26,12 +26,17 @@ import plotly.graph_objects as go  # noqa: E402
 from lancedb.embeddings.base import TextEmbeddingFunction  # noqa: E402
 from lancedb.embeddings.registry import register  # noqa: E402
 from lancedb.embeddings.utils import TEXT  # noqa: E402
+from openai import APITimeoutError  # noqa: E402
 from rich import print as rich_print  # noqa: E402
 from rich import table  # noqa: E402
 
 from .azure_ai import get_credential, get_openai_client  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+# Canonical transport-mode codes used by the vector database and the API.
+MODE_LABELS: dict[str, str] = {"0": "aviation", "1": "rail", "2": "maritime"}
+MODE_IDS: dict[str, str] = {label.title(): code for code, label in MODE_LABELS.items()}
 
 
 def _sql_string(value: str) -> str:
@@ -205,18 +210,17 @@ class AzureAITextEmbeddingFunction(TextEmbeddingFunction):
             batch_idx = i // batch_size + 1
             batch_start = time.perf_counter()
             try:
-                # Run embed in a thread with timeout so a hanging Azure call
-                # doesn't block the whole search forever.
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(
-                        AzureAITextEmbeddingFunction.client.embeddings.create,
-                        input=batch,
-                        model=self.name,
-                        dimensions=self.ndims(),
-                        **kwargs,
-                    )
-                    rs = future.result(timeout=embed_timeout)
-            except FutureTimeoutError:
+                # Let the OpenAI SDK enforce the timeout. Running this in a
+                # helper thread with future.result(timeout=...) would still
+                # wait for the hung request when the executor shuts down.
+                rs = AzureAITextEmbeddingFunction.client.embeddings.create(
+                    input=batch,
+                    model=self.name,
+                    dimensions=self.ndims(),
+                    timeout=embed_timeout,
+                    **kwargs,
+                )
+            except APITimeoutError:
                 elapsed = time.perf_counter() - batch_start
                 logger.exception(
                     "Embedding batch %d/%d TIMEOUT after %.2fs (timeout=%ds model=%s%s). "
@@ -283,8 +287,9 @@ class AzureAITextEmbeddingFunction(TextEmbeddingFunction):
                 raise
 
 
-class SearchParams(NamedTuple):
-    """Simple class to store search parameters.
+@dataclass(frozen=True)
+class SearchParams:
+    """Search parameters shared by the tools, web API, and stored logs.
 
     Attributes:
         query (str): Query
@@ -306,12 +311,31 @@ class SearchParams(NamedTuple):
     modes: list[str]
     agencies: list[str]
     location: str | None = None
-    occurrence_type: list[str] = []  # noqa: RUF012
+    occurrence_type: list[str] = field(default_factory=list)
     fatalities_range: tuple[int, int] | None = None
     injuries_range: tuple[int, int] | None = None
     metadata_filter: str | None = None
-    report_ids: list[str] = []  # noqa: RUF012
-    agency_ids: list[str] = []  # noqa: RUF012
+    report_ids: list[str] = field(default_factory=list)
+    agency_ids: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the parameters as a plain dictionary.
+
+        Returns:
+            dict[str, Any]: Field name to value.
+        """
+        return asdict(self)
+
+    def replace(self, **changes: Any) -> "SearchParams":
+        """Return a copy with selected fields changed.
+
+        Args:
+            **changes: Field values to replace.
+
+        Returns:
+            SearchParams: Updated parameters.
+        """
+        return dataclass_replace(self, **changes)
 
 
 class Searcher:
@@ -654,7 +678,7 @@ class Searcher:
         final_query: list[float] | str | None = None
         if not params.query or params.query is None:
             final_query = None
-            params = params._replace(search_type=None)
+            params = params.replace(search_type=None)
         elif params.search_type in {"fts", "vector"}:
             final_query = params.query
         else:
@@ -697,10 +721,7 @@ class Searcher:
             info["relevant_results"] = len(results)
 
             results["mode"] = results["mode"].apply(
-                lambda x: {"0": "aviation", "1": "rail", "2": "maritime"}.get(
-                    str(x).strip(),
-                    str(x),
-                ),
+                lambda x: MODE_LABELS.get(str(x).strip(), str(x)),
             )
 
             plots = _build_plots(results) if include_plots else {}

@@ -1,6 +1,6 @@
 """Development server for TAIC Smart Tools.
 
-Builds the admin frontend, runs the FastAPI/Gradio app, and auto-rebuilds
+Builds the SPA frontend, runs the FastAPI app, and auto-rebuilds
 documentation when files change.
 
 Usage:
@@ -175,7 +175,7 @@ def build_frontend() -> None:
 
     npm = resolve_executable("npm")
     if not (FRONTEND_DIR / "node_modules").is_dir():
-        logger.info("📦 Installing admin frontend dependencies...")
+        logger.info("📦 Installing SPA frontend dependencies...")
         install = subprocess.run(  # noqa: S603
             [npm, "ci"],
             cwd=FRONTEND_DIR,
@@ -189,7 +189,7 @@ def build_frontend() -> None:
             msg = f"npm ci failed in {FRONTEND_DIR}: {detail}"
             raise RuntimeError(msg)
 
-    logger.info("🧱 Building admin frontend...")
+    logger.info("🧱 Building SPA frontend...")
     build = subprocess.run(  # noqa: S603
         [npm, "run", "build"],
         cwd=FRONTEND_DIR,
@@ -261,7 +261,7 @@ class DocsRebuilder(FileSystemEventHandler):
         self.rebuild_docs(path)
 
     def rebuild_docs(self, changed_file):
-        """Execute mkdocs build command."""
+        """Execute the documentation build."""
         self.last_rebuild = time.time()
         self.pending_rebuild = False
 
@@ -274,9 +274,8 @@ class DocsRebuilder(FileSystemEventHandler):
                 [
                     resolve_executable("uv"),
                     "run",
-                    resolve_executable("mkdocs"),
+                    resolve_executable("zensical"),
                     "build",
-                    "--quiet",
                 ],
                 check=False,
                 capture_output=True,
@@ -311,9 +310,8 @@ def start_docs_watcher():
             [
                 resolve_executable("uv"),
                 "run",
-                resolve_executable("mkdocs"),
+                resolve_executable("zensical"),
                 "build",
-                "--quiet",
             ],
             check=False,
             capture_output=True,
@@ -391,7 +389,7 @@ def main(port: int = 7860):  # noqa: C901, PLR0915
     logger.info("🚀 TAIC Smart Tools - Development Server")
     logger.info("%s\n", "=" * 50)
     logger.info("Services:")
-    logger.info("  📱 Gradio App:  http://localhost:%s", port)
+    logger.info("  📱 App:          http://localhost:%s", port)
     logger.info("  🛠️  Admin:       http://localhost:%s/admin", port)
     logger.info("  📚 Docs:        http://localhost:%s/documentation", port)
     logger.info("Auto-reload enabled for:")
@@ -404,7 +402,7 @@ def main(port: int = 7860):  # noqa: C901, PLR0915
     try:
         build_frontend()
     except Exception:
-        logger.exception("❌ Failed to build admin frontend")
+        logger.exception("❌ Failed to build SPA frontend")
         raise SystemExit(1) from None
 
     # Start docs watcher - this will exit if build fails
@@ -413,8 +411,8 @@ def main(port: int = 7860):  # noqa: C901, PLR0915
     # Give a moment for initial build
     time.sleep(1)
 
-    # Start FastAPI/Gradio app
-    logger.info("📱 Starting Gradio app...")
+    # Start FastAPI app
+    logger.info("📱 Starting app...")
 
     try:
         app_process = subprocess.Popen(  # noqa: S603

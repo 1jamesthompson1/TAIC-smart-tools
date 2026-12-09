@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend.admin import telemetry
-from backend.admin.telemetry import TraceQueryError, calculate_cost
+from backend.admin.telemetry import TraceQueryError
+from backend.usage import NZD_PER_USD, calculate_cost
 
 INPUT_TOKENS_BASE = 200_000
 OUTPUT_TOKENS_BASE = 100_000
@@ -39,6 +40,34 @@ def test_cost_uses_public_gpt6_luna_rates():
     assert cost["input_cost_usd"] == pytest.approx(LUNA_INPUT_COST)
     assert cost["output_cost_usd"] == pytest.approx(LUNA_OUTPUT_COST)
     assert cost["total_cost_usd"] == pytest.approx(LUNA_TOTAL_COST)
+
+
+@pytest.mark.parametrize(
+    ("model", "input_rate", "output_rate", "cached_rate", "write_rate"),
+    [
+        ("gpt-6.1-terra", 1.00, 5.00, 0.05, 1.25),
+        ("gpt-6.2-sol", 2.00, 10.00, 0.10, 2.50),
+    ],
+)
+def test_cost_supports_terra_and_sol(
+    model,
+    input_rate,
+    output_rate,
+    cached_rate,
+    write_rate,
+):
+    """Each supported model resolves to its own public list price."""
+    usage = {"input_tokens": 100_000, "output_tokens": 100_000}
+
+    cost = calculate_cost(usage, model=model)
+
+    assert cost["pricing_model"] == model
+    assert cost["input_cost_per_million"] == pytest.approx(input_rate)
+    assert cost["output_cost_per_million"] == pytest.approx(output_rate)
+    assert cost["cached_input_cost_per_million"] == pytest.approx(cached_rate)
+    assert cost["cache_write_cost_per_million"] == pytest.approx(write_rate)
+    assert cost["input_cost_usd"] == pytest.approx(0.1 * input_rate)
+    assert cost["output_cost_usd"] == pytest.approx(0.1 * output_rate)
 
 
 @pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-mini-2025"])
@@ -134,6 +163,7 @@ def test_usage_windows_use_one_query(monkeypatch):
 
     assert len(queries) == 1
     assert 'name startswith "chat "' in queries[0]
+    assert 'name startswith "invoke_agent"' in queries[0]
     assert rows["conversation-1"]["input_tokens_recent"] == 200  # noqa: PLR2004
     assert rows["conversation-1"]["input_tokens"] == 300  # noqa: PLR2004
     assert rows["conversation-1"]["turns"] == 2  # noqa: PLR2004
@@ -212,7 +242,7 @@ def test_cost_includes_nzd_conversion():
         model="gpt-6-luna",
     )
 
-    assert cost["nzd_per_usd"] == telemetry.NZD_PER_USD
+    assert cost["nzd_per_usd"] == NZD_PER_USD
     assert cost["total_cost_nzd"] == pytest.approx(
-        cost["total_cost_usd"] * telemetry.NZD_PER_USD,
+        cost["total_cost_usd"] * NZD_PER_USD,
     )

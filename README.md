@@ -28,9 +28,7 @@
 
 ## Project Status
 
-In November 2025 this app was deployed organisation wide at TAIC. There is no public access at the moment.
-
-The app is currently deployed internally and privately, however it is feasible to create a new deployment that is completely separate from this one to be used by other organisations. Any interest in your own deployment or a tool like this should be directed to James Thompson (1jamesthompson1 [at] gmail dot com)
+In November 2025 this app was deployed organisation wide at TAIC. A major update was released in December 2026. There is no public access at the moment.
 
 ## Contributing
 
@@ -78,9 +76,9 @@ cp .env.example .env
 
 Login to Azure CLI with `az login` and ensure you have appropriate access to the resources needed.
 
-4. **Build the admin frontend (optional)**
+4. **Build the SPA frontend (optional)**
 
-`working_files/dev.py` installs and builds the admin frontend automatically on
+`working_files/dev.py` installs and builds the SPA frontend automatically on
 startup. To build it manually or for production:
 
 ```bash
@@ -90,9 +88,10 @@ npm run build
 cd ..
 ```
 
-FastAPI serves `frontend/dist` at `/admin`. For frontend hot reload, run
+FastAPI serves `frontend/dist` at `/`. For frontend hot reload, run
 `VITE_API_TARGET=http://localhost:7860 npm run dev` in `frontend/` and open
-`http://localhost:5173/admin`.
+`http://localhost:5173/chat`. Playwright end-to-end tests run with
+`npm run test:e2e` from `frontend/`.
 
 5. **Run the app locally**
 
@@ -109,8 +108,9 @@ uv run uvicorn app:app --host localhost --port 7860 --reload --timeout-graceful-
 
 6. **Access the application**
 - Open the URL printed by the dev server (normally `http://localhost:7860`)
+- Assistant: the printed URL with `/chat`
+- Knowledge search: the printed URL with `/search`
 - Documentation: the printed URL with `/documentation`
-- Tools interface: the printed URL with `/tools`
 - Admin console: the printed URL with `/admin` (requires the `TAIC.Admin` Entra app role)
 
 ### Development Workflow

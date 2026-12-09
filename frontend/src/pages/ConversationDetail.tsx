@@ -1,6 +1,13 @@
+/**
+ * Admin detail view for one conversation, its traces, and cost.
+ *
+ * @module
+ */
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { ApiError, apiFetch, rawConversationUrl } from "../api";
+import { ActivityStepCard } from "../components/ActivityStepCard";
+import { Loading } from "../components/Spinner";
 import { money, moneyNZD, number, text } from "../format";
 import type {
   ActivityItem,
@@ -9,6 +16,7 @@ import type {
   MessageItem,
 } from "../types";
 
+/** Render one conversation's transcript, traces, cost, and admin actions. */
 export function ConversationDetailPage() {
   const { username = "", id = "" } = useParams();
   const navigate = useNavigate();
@@ -41,7 +49,7 @@ export function ConversationDetailPage() {
         setActionError(result.message || "The action failed.");
         return;
       }
-      if (action === "purge") navigate("/conversations");
+      if (action === "purge") navigate("/admin/conversations");
       else load();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -59,17 +67,17 @@ export function ConversationDetailPage() {
       <section className="panel">
         <h1>Conversation unavailable</h1>
         <p>{error}</p>
-        <Link className="button" to="/conversations">Back to conversations</Link>
+        <Link className="button" to="/admin/conversations">Back to conversations</Link>
       </section>
     );
   }
-  if (!data) return <div className="empty">Loading conversation…</div>;
+  if (!data) return <Loading label="Loading conversation…" />;
 
   const conversation = data.conversation;
   const cost = data.cost;
   return (
     <>
-      <p className="small"><Link to="/conversations">← Back to conversations</Link></p>
+      <p className="small"><Link to="/admin/conversations">← Back to conversations</Link></p>
       <div className="panel-head">
         <div>
           <h1>{conversation.conversation_title || "Untitled Conversation"}</h1>
@@ -257,7 +265,9 @@ export function ConversationDetailPage() {
 
       <div className="danger-zone">
         <h2>Permanent deletion</h2>
-        <p>This removes the conversation blob and metadata row. It cannot be undone. Type the conversation ID to confirm.</p>
+        <p>This removes the conversation snapshot, any legacy transcript blob,
+          and the metadata row. It cannot be undone. Type the conversation ID to
+          confirm.</p>
         <input
           type="text"
           value={confirmText}
@@ -327,31 +337,16 @@ function ActivityGroup({ item }: { item: ActivityItem }) {
 
 function ToolStep({ step }: { step: ActivityStep }) {
   return (
-    <details className="tool-step" open={step.status === "pending"}>
-      <summary>
-        <span className="tool-name">{step.title}</span>
-        {step.kind === "tool" && step.arguments && (
-          <span className="tool-preview" title={step.arguments}>{step.arguments}</span>
-        )}
-        {step.status === "pending" && <span className="tool-status">running…</span>}
-        <span className="chev">›</span>
-      </summary>
-      <div className="tool-body">
-        {step.kind === "reasoning" ? (
-          <>
-            <div className="tool-label">Planning</div>
-            <pre className="tool-output">{step.content || "(no content)"}</pre>
-          </>
-        ) : (
-          <>
-            <div className="tool-label">Arguments</div>
-            <pre className="tool-args">{step.arguments || "(none)"}</pre>
-            <div className="tool-label">Output</div>
-            <pre className="tool-output">{step.output || "(no output)"}</pre>
-            {step.call_id && <div className="muted small mono">Call ID: {step.call_id}</div>}
-          </>
-        )}
-      </div>
-    </details>
+    <ActivityStepCard
+      step={{
+        kind: step.kind === "reasoning" ? "reasoning" : "tool",
+        title: step.title,
+        content: step.content,
+        arguments: step.arguments,
+        output: step.output,
+        callId: step.call_id,
+        running: step.status === "pending",
+      }}
+    />
   );
 }

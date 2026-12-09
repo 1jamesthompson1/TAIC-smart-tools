@@ -7,7 +7,6 @@ process can serve the compiled SPA from ``frontend/dist``.
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import re
@@ -17,12 +16,33 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from backend import version
+from backend.storage import is_valid_partition_key, is_valid_record_id
+from backend.usage import NZD_PER_USD, calculate_cost
 
 from . import service as admin_service
 from . import telemetry as trace_queries
-from .telemetry import NZD_PER_USD, calculate_cost
 
 logger = logging.getLogger(__name__)
+
+
+def _require_admin_path(username: str, conversation_id: str) -> tuple[str, str]:
+    """Validate admin path parameters used as storage keys.
+
+    Args:
+        username: Conversation owner partition key.
+        conversation_id: Conversation row key.
+
+    Returns:
+        tuple[str, str]: Validated username and conversation ID.
+
+    Raises:
+        HTTPException: 400 when either value contains unsafe characters.
+    """
+    if not is_valid_partition_key(username):
+        raise HTTPException(status_code=400, detail="Invalid username")
+    if not is_valid_record_id(conversation_id):
+        raise HTTPException(status_code=400, detail="Invalid conversation ID")
+    return username, conversation_id
 
 
 def _require_admin(request: Request) -> str:
@@ -44,29 +64,6 @@ def _require_admin(request: Request) -> str:
     if user:
         raise HTTPException(status_code=403, detail="Admin access required")
     raise HTTPException(status_code=401, detail="Not authenticated")
-
-
-def _verify_csrf(request: Request) -> None:
-    """Validate the session CSRF token from the request header.
-
-    Args:
-        request: Current request.
-
-    Raises:
-        HTTPException: If the token is missing or invalid.
-    """
-    expected = request.session.get("admin_csrf")
-    submitted = request.headers.get("x-csrf-token", "")
-    valid = (
-        isinstance(expected, str)
-        and bool(submitted)
-        and hmac.compare_digest(
-            expected.encode("utf-8", "surrogatepass"),
-            submitted.encode("utf-8", "surrogatepass"),
-        )
-    )
-    if not valid:
-        raise HTTPException(status_code=403, detail="Invalid CSRF token")
 
 
 def mount_admin_api(  # noqa: C901, PLR0915
@@ -115,7 +112,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             "admin": admin,
             "csrf_token": admin_service.csrf_token(request),
             "app_version": version.get_display_version(),
-            "environment": version.get_deployment_slot(),
+            "environment": version.get_environment(),
             "trace_days": trace_queries.DEFAULT_TRACE_DAYS,
         }
 
@@ -249,6 +246,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             HTTPException: When the conversation does not exist.
         """
         _require_admin(request)
+        username, conversation_id = _require_admin_path(username, conversation_id)
         conversation = conversation_store.load_single_conversation(
             username,
             conversation_id,
@@ -339,6 +337,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             HTTPException: When the conversation does not exist.
         """
         _require_admin(request)
+        username, conversation_id = _require_admin_path(username, conversation_id)
         conversation = conversation_store.load_single_conversation(
             username,
             conversation_id,
@@ -368,7 +367,8 @@ def mount_admin_api(  # noqa: C901, PLR0915
             dict[str, Any]: Operation result.
         """
         admin = _require_admin(request)
-        _verify_csrf(request)
+        admin_service.verify_csrf(request)
+        username, conversation_id = _require_admin_path(username, conversation_id)
         ok = conversation_store.delete_conversation(username, conversation_id)
         logger.info(
             "admin=%s action=conversation.delete target=%s/%s ok=%s",
@@ -394,7 +394,8 @@ def mount_admin_api(  # noqa: C901, PLR0915
             dict[str, Any]: Operation result.
         """
         admin = _require_admin(request)
-        _verify_csrf(request)
+        admin_service.verify_csrf(request)
+        username, conversation_id = _require_admin_path(username, conversation_id)
         ok = conversation_store.restore_conversation(username, conversation_id)
         logger.info(
             "admin=%s action=conversation.restore target=%s/%s ok=%s",
@@ -424,7 +425,8 @@ def mount_admin_api(  # noqa: C901, PLR0915
             HTTPException: When confirmation does not match.
         """
         admin = _require_admin(request)
-        _verify_csrf(request)
+        admin_service.verify_csrf(request)
+        username, conversation_id = _require_admin_path(username, conversation_id)
         confirm = str((payload or {}).get("confirm") or "").strip()
         if confirm != conversation_id:
             raise HTTPException(

@@ -1,61 +1,117 @@
-import { useEffect, useState } from "react";
+/**
+ * Application shell: loads the session, configures the router, and guards
+ * admin routes. Server-side authorization remains authoritative.
+ *
+ * @module
+ */
+import { useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
-import { ApiError, loadSession } from "./api";
+import { ApiError, loadAppSession } from "./api";
+import { AdminLayout } from "./components/AdminLayout";
 import { Layout } from "./components/Layout";
-import { ConversationDetailPage } from "./pages/ConversationDetail";
-import { ConversationsPage } from "./pages/Conversations";
+import { Loading } from "./components/Spinner";
+import { ChatPage } from "./pages/Chat";
+import { SearchPage } from "./pages/Search";
 import { DashboardPage } from "./pages/Dashboard";
+import { ConversationsPage } from "./pages/Conversations";
+import { ConversationDetailPage } from "./pages/ConversationDetail";
 import { SearchesPage } from "./pages/Searches";
-import type { AdminSession } from "./types";
+import type { AppSession } from "./types";
 
+function AdminGuard({ session, children }: { session: AppSession; children: ReactNode }) {
+  if (!session.is_admin) {
+    return (
+      <section className="panel">
+        <h1>Admin access required</h1>
+        <p>Your account is not in the <code>ADMIN_USERS</code> allowlist.</p>
+        <a className="button" href="/chat">Back to assistant</a>
+      </section>
+    );
+  }
+  return <>{children}</>;
+}
+
+/** Root SPA component that renders the session-aware route table. */
 export function App() {
-  const [session, setSession] = useState<AdminSession | null>(null);
+  const [session, setSession] = useState<AppSession | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    loadSession()
+    loadAppSession()
       .then(setSession)
-      .catch((err: unknown) => {
-        if (err instanceof ApiError && err.status === 401) {
+      .catch((caught: unknown) => {
+        if (caught instanceof ApiError && caught.status === 401) {
           window.location.href = "/login";
           return;
         }
-        setError(err instanceof Error ? err.message : String(err));
+        setError(caught instanceof Error ? caught.message : String(caught));
       });
   }, []);
 
   if (error) {
     return (
-      <main>
-        <section className="panel">
-          <h1>Admin console unavailable</h1>
-          <p>{error}</p>
-          <p>
-            <a className="button" href="/tools">
-              Back to TAIC smart tools
-            </a>
-          </p>
-        </section>
+      <main className="main-content">
+        <div className="notice error-text" role="alert">{error}</div>
       </main>
     );
   }
-
   if (!session) {
-    return <div className="empty">Loading admin console…</div>;
+    return (
+      <div className="app-loading">
+        <Loading label="Loading TAIC Smart Tools…" />
+      </div>
+    );
   }
 
   return (
-    <BrowserRouter basename="/admin">
+    <BrowserRouter>
       <Layout session={session}>
         <Routes>
-          <Route path="/" element={<DashboardPage />} />
-          <Route path="/conversations" element={<ConversationsPage />} />
+          <Route path="/" element={<Navigate to="/chat" replace />} />
+          <Route path="/chat" element={<ChatPage />} />
+          <Route path="/chat/:id" element={<ChatPage />} />
+          <Route path="/search" element={<SearchPage />} />
           <Route
-            path="/conversations/:username/:id"
-            element={<ConversationDetailPage />}
+            path="/admin"
+            element={
+              <AdminGuard session={session}>
+                <AdminLayout>
+                  <DashboardPage />
+                </AdminLayout>
+              </AdminGuard>
+            }
           />
-          <Route path="/searches" element={<SearchesPage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route
+            path="/admin/conversations"
+            element={
+              <AdminGuard session={session}>
+                <AdminLayout>
+                  <ConversationsPage />
+                </AdminLayout>
+              </AdminGuard>
+            }
+          />
+          <Route
+            path="/admin/conversations/:username/:id"
+            element={
+              <AdminGuard session={session}>
+                <AdminLayout>
+                  <ConversationDetailPage />
+                </AdminLayout>
+              </AdminGuard>
+            }
+          />
+          <Route
+            path="/admin/searches"
+            element={
+              <AdminGuard session={session}>
+                <AdminLayout>
+                  <SearchesPage />
+                </AdminLayout>
+              </AdminGuard>
+            }
+          />
+          <Route path="*" element={<Navigate to="/chat" replace />} />
         </Routes>
       </Layout>
     </BrowserRouter>

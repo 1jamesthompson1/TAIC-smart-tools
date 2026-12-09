@@ -11,6 +11,28 @@
 
 set -e  # Exit on any error
 
+AZCOPY_ATTEMPTS="${AZCOPY_ATTEMPTS:-3}"
+AZCOPY_RETRY_SECONDS="${AZCOPY_RETRY_SECONDS:-5}"
+
+run_with_retries() {
+    local description="$1"
+    shift
+    local attempt=1
+    while true; do
+        if "$@"; then
+            return 0
+        fi
+        if [ "${attempt}" -ge "${AZCOPY_ATTEMPTS}" ]; then
+            echo "${description} failed after ${AZCOPY_ATTEMPTS} attempt(s)"
+            return 1
+        fi
+        local delay=$((attempt * AZCOPY_RETRY_SECONDS))
+        echo "${description} failed (attempt ${attempt}/${AZCOPY_ATTEMPTS}); retrying in ${delay}s..."
+        sleep "${delay}"
+        attempt=$((attempt + 1))
+    done
+}
+
 VERSION=$(grep -m1 '^version = ' pyproject.toml | sed 's/version = "\(.*\)"/\1/')
 echo "TAIC Smart Assistant version ${VERSION}"
 
@@ -27,9 +49,9 @@ else
     # dev/beta test identity). Without it, azcopy uses the system-assigned one.
     echo "Downloading vector database using managed identity..."
     if [ -n "${AZURE_CLIENT_ID:-}" ]; then
-        azcopy login --identity --identity-client-id "${AZURE_CLIENT_ID}"
+        run_with_retries "azcopy login" azcopy login --identity --identity-client-id "${AZURE_CLIENT_ID}"
     else
-        azcopy login --identity
+        run_with_retries "azcopy login" azcopy login --identity
     fi
     ACCOUNT_NAME="${AZURE_STORAGE_ACCOUNT_NAME:-taicdocumentsearcherdata}"
     # VECTORDB_DOWNLOAD_PATH may include the container name, e.g.
@@ -37,7 +59,7 @@ else
     VECTORDB_SOURCE="${VECTORDB_DOWNLOAD_PATH:-vectordb/prod}"
     VECTORDB_SOURCE="${VECTORDB_SOURCE#/}"
     VECTORDB_SOURCE="${VECTORDB_SOURCE#vectordb/}"
-    azcopy cp "https://${ACCOUNT_NAME}.blob.core.windows.net/vectordb/${VECTORDB_SOURCE}/*" "${VECTORDB_DIR}" --recursive --overwrite=true
+    run_with_retries "azcopy copy" azcopy cp "https://${ACCOUNT_NAME}.blob.core.windows.net/vectordb/${VECTORDB_SOURCE}/*" "${VECTORDB_DIR}" --recursive --overwrite=true
 
     touch "${VECTORDB_MARKER}"
     echo "Vector database download completed!"

@@ -1,9 +1,16 @@
+/**
+ * Admin knowledge-search log browser with filters and pagination.
+ *
+ * @module
+ */
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { apiFetch } from "../api";
+import { Loading } from "../components/Spinner";
 import { number, text } from "../format";
 import type { Paginated, SearchRow } from "../types";
 
+/** Render the filterable, paginated admin search-log list. */
 export function SearchesPage() {
   const [params, setParams] = useSearchParams();
   const [data, setData] = useState<Paginated<SearchRow> | null>(null);
@@ -116,7 +123,7 @@ export function SearchesPage() {
         ) : data ? (
           <div className="empty">No searches match these filters.</div>
         ) : (
-          <div className="empty">Loading searches…</div>
+          <Loading label="Loading searches…" />
         )}
         {data && data.pages > 1 && (
           <div className="pager">

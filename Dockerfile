@@ -17,9 +17,6 @@ ENV UV_COMPILE_BYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 
-# Do not send Gradio telemetry from an internal deployment.
-ENV GRADIO_ANALYTICS_ENABLED=False
-
 # Copy from the cache instead of linking since it's a mounted volume
 ENV UV_LINK_MODE=copy
 
@@ -44,9 +41,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 ENV PATH="/app/.venv/bin:$PATH"
 
 # Build documentation site
-RUN uv run mkdocs build --quiet
+RUN uv run zensical build
 
-# The admin SPA is built in the Node stage and served by FastAPI.
+# The SPA is built in the Node stage and served by FastAPI.
 COPY --from=frontend /frontend/dist /app/frontend/dist
 
 # Install necessary packages for Azure CLI and runtime dependencies
@@ -83,6 +80,11 @@ ENV PORT=8080
 
 # Expose the port that the app runs on
 EXPOSE ${PORT}
+
+# Let orchestrators detect a hung process. The start period allows time for the
+# vector database download and documentation/startup checks.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
 
 # Reset the entrypoint, don't invoke `uv`
 ENTRYPOINT []

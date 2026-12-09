@@ -7,7 +7,7 @@ This guide will help you set up a local development environment for TAIC Smart T
 - Linux or WSL (Windows Subsystem for Linux)
 - Python 3.11 or 3.12
 - Git
-- Node.js 22+ and npm (for the admin frontend)
+- Node.js 22+ and npm (for the SPA frontend)
 - Azure CLI
 - AzCopy
 
@@ -64,20 +64,22 @@ cp .env.example .env
 # Edit .env with your credentials
 ```
 
-Local development must declare `APP_ENV=local` (the example does). Security
-checks treat `staging`, `production`, unknown, and unset environments as
-production: those deployments refuse `DEV=true` and refuse to start without
-`SESSION_SECRET_KEY`. On deployed App Service slots, set `APP_ENV` as a
-slot-specific app setting (`dev`, `beta`, `staging`, or `production`). There
-is no fallback: if `APP_ENV` is missing, the app treats the deployment as
-production.
+Local development must declare `APP_ENV=local` (the example does). The current
+environment classification treats `local`, `dev`, `development`, `beta`,
+`test`, `testing`, and `ci` as non-production. Every other value, including
+`staging`, `production`, and an unrecognised value, enforces production
+safeguards: `DEV=true` is refused, `NO_LOGIN`/`NO_LOGS` are refused, and
+`SESSION_SECRET_KEY` is required. On deployed App Service slots, set `APP_ENV`
+as a slot-specific app setting so a slot swap cannot move a development setting
+into production. Never enable `DEV`, `NO_LOGIN`, or `NO_LOGS` on a shared or
+externally reachable deployment.
 
 You then need to login to Azure CLI with `az login` and ensure you have appropriate access to the resources needed.
 
-### 6. Admin Frontend
+### 6. SPA Frontend
 
 `uv run working_files/dev.py` installs frontend dependencies when needed and
-builds the admin SPA automatically before starting FastAPI. To build it manually
+builds the SPA automatically before starting FastAPI. To build it manually
 or for production:
 
 ```bash
@@ -87,7 +89,7 @@ npm run build
 cd ..
 ```
 
-FastAPI serves the compiled admin SPA from `frontend/dist`. For frontend hot
+FastAPI serves the compiled SPA from `frontend/dist`. For frontend hot
 reload, run Vite separately and point it at the dev server:
 
 ```bash
@@ -95,7 +97,7 @@ cd frontend
 VITE_API_TARGET=http://localhost:7860 npm run dev
 ```
 
-Open `http://localhost:5173/admin` during frontend development.
+Open `http://localhost:5173/chat` during frontend development.
 
 ### 7. Run the Application
 
@@ -103,14 +105,15 @@ Open `http://localhost:5173/admin` during frontend development.
 uv run working_files/dev.py
 ```
 
-This will start both the webapp and the mkdocs documentation server with live reload. It automatically uses the next free port if 7860 is already in use, and prints the selected URL. To start from a different port, use `uv run working_files/dev.py --port 7861`.
+This will start both the webapp and the documentation server with live reload. It automatically uses the next free port if 7860 is already in use, and prints the selected URL. To start from a different port, use `uv run working_files/dev.py --port 7861`.
 
 ### 8. Access the Application
 
 Use the URL printed by the dev server (normally `http://localhost:7860`).
 
-- Main interface: printed URL
-- Tools interface: printed URL + `/tools`
+- Assistant: printed URL + `/chat`
+- Knowledge search: printed URL + `/search`
+- Documentation: printed URL + `/documentation`
 - Admin console: printed URL + `/admin` (requires a built `frontend/dist` and the `TAIC.Admin` app role)
 - Local app version: `local-<branch>-<commit>` (set by `APP_ENV=local`)
 
@@ -161,22 +164,77 @@ git checkout -b feature/your-feature-name
 
 ## Project Structure
 
-```
+The repository is split into a Python backend, a React/TypeScript SPA, and
+supporting documentation, test, and maintenance directories.
+
+```text
 TAIC_smart_assistant/
-├── app.py                 # Main FastAPI/Gradio application
-├── backend/               # Core backend modules
-│   ├── assistant.py       # AI assistant logic
-│   ├── assistant_tools.py # Tools for the assistant
-│   ├── searching.py       # Search functionality
-│   ├── storage.py         # Azure storage interfaces
-│   └── version.py         # Version management
-├── static/                # Static web assets
-├── tests/                 # Test suite
-├── working_files/         # Development utilities
-└── workbench/            # Experimental work
+├── app.py                      # FastAPI composition root: auth, storage, APIs, SPA
+├── backend/                    # Python application package
+│   ├── admin/                  # Admin console API and data helpers
+│   │   ├── api.py              # /api/admin routes
+│   │   ├── auth.py             # Session identity, admin role, and CSRF helpers
+│   │   ├── dashboard.py        # Dashboard stats, filtering, pagination, trace usage
+│   │   ├── service.py          # Admin data helpers and shared server utilities
+│   │   ├── telemetry.py        # Application Insights trace and usage queries
+│   │   └── transcript.py       # Transcript grouping for the admin view
+│   ├── agui_store.py           # AG-UI thread snapshots backed by Azure Blob Storage
+│   ├── assistant.py            # Assistant prompts, model client, and agent setup
+│   ├── assistant_tools.py      # Tools exposed to the assistant
+│   ├── azure_ai.py             # Azure OpenAI auth, clients, and observability
+│   ├── conversation.py         # Conversation history and persistence adapters
+│   ├── conversation_titles.py  # Short conversation-title generation
+│   ├── result_analysis.py      # Aggregations used by analyze_results
+│   ├── searching.py            # LanceDB search and embeddings
+│   ├── storage.py              # Azure Blob/Table storage stores
+│   ├── transcript_pdf.py       # Conversation transcript PDF rendering
+│   ├── usage.py                # Canonical token-usage values
+│   ├── version.py              # App version and environment resolution
+│   └── web_api.py              # /api routes and the AG-UI assistant endpoint
+├── frontend/                   # React/TypeScript SPA
+│   ├── e2e/                    # Playwright end-to-end tests and mock server
+│   ├── src/
+│   │   ├── components/         # Shared layout, chat thread, dialogs, spinners
+│   │   ├── pages/              # Chat, search, and admin pages
+│   │   ├── App.tsx             # Session bootstrap, router, and admin guard
+│   │   ├── api.ts              # Typed fetch wrapper and CSRF handling
+│   │   ├── format.ts           # Number, money, and text formatting
+│   │   ├── fuzzy.ts            # Sidebar fuzzy matching
+│   │   ├── main.tsx            # React entry point
+│   │   ├── styles.css          # Shared application styling
+│   │   └── types.ts            # API and transcript TypeScript types
+│   ├── public/                 # Static assets copied by Vite (favicon)
+│   ├── index.html              # Vite HTML entry point
+│   ├── package.json            # Frontend scripts and dependencies
+│   ├── playwright.config.ts    # End-to-end test configuration
+│   ├── tsconfig.json           # TypeScript configuration
+│   ├── typedoc.json            # Frontend API-reference generation
+│   └── vite.config.ts          # Dev server and backend proxy
+├── docs/                       # Documentation source (user, developer, API)
+├── evals/                      # Promptfoo evaluation providers and cases
+├── skills/                     # Markdown investigator skills read by the assistant
+├── tests/                      # Pytest suite
+├── workbench/                  # Experimental notebooks and migration scripts
+├── working_files/              # Local development and vector-DB utilities
+├── vectordb/                   # Local vector database (generated, gitignored)
+├── Dockerfile                  # Multi-stage SPA + Python runtime image
+├── mkdocs.yml                  # Documentation navigation and Zensical settings
+├── pyproject.toml              # Python dependencies and tool configuration
+├── startup.sh                  # Container entrypoint: vector DB download, uvicorn
+└── uv.lock                     # Locked Python dependency graph
 ```
 
+Generated directories such as `frontend/dist/` (compiled SPA), `site/`
+(compiled documentation), `.venv/`, and `vectordb/` are not committed.
+
 ## Running Tests
+
+The test suite warns when a configured conversation/search container or table
+name does not start with `test`. Always point `.env` (or the shell
+environment) at test-prefixed resources before running `uv run pytest`: the app
+connects to storage at import time, so a production configuration can let tests
+read or write real data. Real-service integration tests additionally require
+`TEST_USE_REAL_SERVICES=true`.
 
 ```bash
 # Run all tests

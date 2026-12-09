@@ -12,17 +12,18 @@ See [Getting Started](getting-started.md) for setup instructions.
 
 ## Documentation
 
-Documentation is built with **MkDocs + Material theme**.
+Documentation is built with **Zensical** using the existing
+MkDocs-compatible `mkdocs.yml`.
 
 ```bash
 # Dev mode (auto-rebuild app + docs)
 uv run working_files/dev.py
 
 # Preview only (live reload)
-uv run mkdocs serve
+uv run zensical serve
 
 # Build static site
-uv run mkdocs build
+uv run zensical build
 ```
 
 **Writing docs:**
@@ -58,7 +59,7 @@ graph LR
 ```
 ````
 
-**Callout boxes ([Material docs](https://squidfunk.github.io/mkdocs-material/reference/admonitions/)):**
+**Callout boxes ([Material-compatible syntax](https://squidfunk.github.io/mkdocs-material/reference/admonitions/)):**
 ```markdown
 !!! note
     This is a note callout.
@@ -115,7 +116,7 @@ az pipelines run --name "deploy" --variables run-branch="$(git branch --show-cur
 
 The branch/commit label comes from the `GIT_BRANCH` and `GIT_COMMIT` app settings, which the deploy pipeline sets as **slot-specific settings** — they stay with the slot and never move to production during a slot swap.
 
-Security checks use the `APP_ENV` app setting only (`dev`, `beta`, `staging`, `production`). Set it as a slot-specific setting so a swap cannot move `dev` into production. If `APP_ENV` is missing or unrecognised the app treats the deployment as production and refuses `DEV=true` or a missing `SESSION_SECRET_KEY`.
+Security checks use the `APP_ENV` app setting. Set it as a slot-specific setting so a swap cannot move `dev` into production. `dev`, `beta`, `staging`, and `production` all enforce production safeguards (secure cookies, required `SESSION_SECRET_KEY`, and refusal of `DEV`/`NO_LOGIN`/`NO_LOGS`). `local`, `test`, `testing`, and `ci` are non-production and are refused when the process is running on Azure. If `APP_ENV` is missing or unrecognised the app refuses to start.
 
 Conversations and search history created on dev/beta slots store the display version (branch/commit label), so they are uniquely attributable to a test deployment. Staging and production store the plain semver. When a conversation stored on dev/beta is loaded elsewhere, the non-semver stored version always produces a warning (never a hard error).
 

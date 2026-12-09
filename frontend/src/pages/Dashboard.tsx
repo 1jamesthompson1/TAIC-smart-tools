@@ -1,6 +1,12 @@
+/**
+ * Admin overview dashboard for usage, cost, and recent conversations.
+ *
+ * @module
+ */
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api";
+import { Loading } from "../components/Spinner";
 import { decimal, money, moneyNZD, number, text } from "../format";
 import type { ConversationRow, DashboardStats } from "../types";
 
@@ -18,6 +24,7 @@ interface Overview {
   nzd_per_usd: number;
 }
 
+/** Render the admin usage overview and recent conversations. */
 export function DashboardPage() {
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState("");
@@ -33,7 +40,7 @@ export function DashboardPage() {
   }, [selectedVersion]);
 
   if (error) return <div className="notice error-text">{error}</div>;
-  if (!data) return <div className="empty">Loading overview…</div>;
+  if (!data) return <Loading label="Loading overview…" />;
 
   const stats = data.stats;
   return (
@@ -100,7 +107,7 @@ export function DashboardPage() {
         <section className="panel">
           <div className="panel-head">
             <h2>Recent conversations</h2>
-            <Link to="/conversations">View all →</Link>
+            <Link to="/admin/conversations">View all →</Link>
           </div>
           {data.recent_conversations.length ? (
             <table>
@@ -117,7 +124,7 @@ export function DashboardPage() {
                 {data.recent_conversations.map((row) => (
                   <tr key={`${row.username}/${row.id}`}>
                     <td>
-                      <Link to={`/conversations/${encodeURIComponent(row.username)}/${encodeURIComponent(row.id)}`}>
+                      <Link to={`/admin/conversations/${encodeURIComponent(row.username)}/${encodeURIComponent(row.id)}`}>
                         {text(row.conversation_title || "Untitled")}
                       </Link>
                       <div className="mono muted small">{row.id}</div>
@@ -157,7 +164,7 @@ export function DashboardPage() {
                   <td>{username}</td>
                   <td>{count}</td>
                   <td>
-                    <Link to={`/conversations?username=${encodeURIComponent(username)}`}>
+                    <Link to={`/admin/conversations?username=${encodeURIComponent(username)}`}>
                       View conversations →
                     </Link>
                   </td>

@@ -1,10 +1,9 @@
 # Searching
 
-The Searching module provides semantic search and analytics functionality.
+The searching module connects to LanceDB, embeds queries with Azure OpenAI,
+builds filtered search expressions, and returns result frames and summary
+figures.
 
 ::: backend.searching
     options:
-      show_root_heading: true
-      show_source: true
       heading_level: 2
-      summary: true

@@ -132,6 +132,32 @@ def test_api_conversation_detail_and_mutation(api_client):
     assert conversations.deleted
 
 
+def test_api_responses_are_not_cached(api_client):
+    """Admin API responses carry no-store headers."""
+    client, _ = api_client
+    _login(client)
+
+    response = client.get("/api/admin/session")
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.headers["cache-control"].startswith("no-store")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/admin/conversations/user/bad%20id",
+        "/api/admin/conversations/bad%23name/11111111-1111-1111-1111-111111111111",
+    ],
+)
+def test_api_rejects_unsafe_path_ids(api_client, path):
+    """Path parameters used as storage keys are validated."""
+    client, _ = api_client
+    _login(client)
+
+    assert client.get(path).status_code == HTTPStatus.BAD_REQUEST
+
+
 def test_api_overview_filters_app_version(api_client):
     """The overview can be restricted to one app version."""
     client, _ = api_client

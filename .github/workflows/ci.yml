@@ -35,8 +35,39 @@ jobs:
         cache-dependency-path: frontend/package-lock.json
     - name: Install frontend dependencies
       run: npm ci
-    - name: Build admin frontend
+    - name: Build SPA frontend
       run: npm run build
+    - name: Regenerate frontend API reference
+      run: npm run docs:api
+    - name: Check frontend API reference is current
+      working-directory: .
+      run: |
+        if [ -n "$(git status --porcelain -- docs/api/frontend)" ]; then
+          echo "Frontend API docs are stale. Run: cd frontend && npm run docs:api"
+          git status --short -- docs/api/frontend
+          exit 1
+        fi
+
+  playwright:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: frontend/package-lock.json
+    - name: Install frontend dependencies
+      run: npm ci
+    - name: Install Playwright Chromium
+      run: npx playwright install --with-deps chromium
+    - name: Build SPA frontend
+      run: npm run build
+    - name: Run Playwright end-to-end tests
+      run: npm run test:e2e
 
   test:
     # Fork PRs cannot request the OIDC token and must not receive the test
@@ -82,7 +113,7 @@ jobs:
       run: uv sync --dev
 
     - name: Build documentation site
-      run: uv run mkdocs build --quiet
+      run: uv run zensical build
 
     - name: Run unit tests with mocks
       run: uv run pytest tests/ -v --cov=backend --cov-report=term-missing

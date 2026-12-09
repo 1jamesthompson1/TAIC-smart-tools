@@ -13,6 +13,7 @@ import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -36,6 +37,7 @@ logger = logging.getLogger(__name__)
 _DELEGATE_AGENT_ID = "taic-delegated-analyst"
 _DELEGATE_AGENT_NAME = "TAIC delegated analyst"
 _TRACE_PREVIEW_CHARS = 2_000
+MAX_DELEGATED_TOOL_CALLS = 5
 
 
 @dataclass(frozen=True)
@@ -98,9 +100,32 @@ def current_runtime() -> ToolRuntime:
     """
     runtime = _RUNTIME.get()
     if runtime is None:
-        msg = "Tool runtime is not set; tools must run inside Assistant.run_turn"
+        msg = "Tool runtime is not set; tools must run inside an assistant turn"
         raise RuntimeError(msg)
     return runtime
+
+
+@contextmanager
+def use_tool_runtime(runtime: ToolRuntime):
+    """Install a tool runtime for the duration of one turn.
+
+    The runtime is carried in a ContextVar because the Agent Framework invokes
+    tools with their schema-defined arguments only; there is no extra parameter
+    through which a per-request runtime could be passed. The context manager
+    makes the lifetime explicit and guarantees cleanup, including when a
+    streamed run is cancelled and finalised in another context.
+
+    Args:
+        runtime: Dependencies for this turn.
+
+    Yields:
+        ToolRuntime: The installed runtime.
+    """
+    token = set_tool_runtime(runtime)
+    try:
+        yield runtime
+    finally:
+        reset_tool_runtime(token)
 
 
 def current_username() -> str | None:
@@ -431,11 +456,20 @@ def documentation(
             found_documents.append("README file not found.")
 
     if "user-documentation" in documents:
-        user_doc_path = project_root / "static" / "user-documentation.html"
-        if user_doc_path.exists():
-            found_documents.append(user_doc_path.read_text(encoding="utf-8"))
-        else:
-            found_documents.append("User documentation file not found.")
+        user_doc_paths = (
+            project_root / "docs" / "user-guide" / "overview.md",
+            project_root / "docs" / "user-guide" / "assistant.md",
+            project_root / "docs" / "user-guide" / "search.md",
+            project_root / "docs" / "user-guide" / "database.md",
+        )
+        user_docs = [
+            path.read_text(encoding="utf-8") for path in user_doc_paths if path.exists()
+        ]
+        found_documents.append(
+            "\n\n".join(user_docs)
+            if user_docs
+            else "User documentation files not found.",
+        )
 
     return "\n\n".join(found_documents)
 
@@ -1019,7 +1053,7 @@ def _run_delegated_tool(
     failed = False
     output: Any = ""
 
-    try:
+    try:  # noqa: PLR1702
         with tracer.start_as_current_span(
             f"execute_tool {tool_name or 'unknown'}",
         ) as span:
@@ -1029,31 +1063,30 @@ def _run_delegated_tool(
             span.set_attribute("taic.delegate.tool", value=True)
             span.set_attribute("taic.delegate.tool.index", index)
 
-            runtime_token = set_tool_runtime(runtime)
             started = time.perf_counter()
             try:
-                tool_args, argument_error = _normalise_delegated_args(
-                    tool_name,
-                    tool_args,
-                )
-                if not tool:
-                    output = f"Error: Unknown tool '{tool_name}'"
-                    failed = True
-                    span.set_status(Status(StatusCode.ERROR, output))
-                elif argument_error:
-                    output = f"Error: {argument_error}"
-                    failed = True
-                    span.set_status(Status(StatusCode.ERROR, output))
-                else:
-                    try:
-                        output = tool(**tool_args)
-                    except Exception as e:  # noqa: BLE001
-                        output = f"Error executing {tool_name}: {e}"
+                with use_tool_runtime(runtime):
+                    tool_args, argument_error = _normalise_delegated_args(
+                        tool_name,
+                        tool_args,
+                    )
+                    if not tool:
+                        output = f"Error: Unknown tool '{tool_name}'"
                         failed = True
-                        span.record_exception(e)
-                        span.set_status(Status(StatusCode.ERROR, str(e)))
+                        span.set_status(Status(StatusCode.ERROR, output))
+                    elif argument_error:
+                        output = f"Error: {argument_error}"
+                        failed = True
+                        span.set_status(Status(StatusCode.ERROR, output))
+                    else:
+                        try:
+                            output = tool(**tool_args)
+                        except Exception as e:  # noqa: BLE001
+                            output = f"Error executing {tool_name}: {e}"
+                            failed = True
+                            span.record_exception(e)
+                            span.set_status(Status(StatusCode.ERROR, str(e)))
             finally:
-                reset_tool_runtime(runtime_token)
                 span.set_attribute(
                     "taic.delegate.tool.duration_ms",
                     round((time.perf_counter() - started) * 1000, 2),
@@ -1208,6 +1241,7 @@ def delegate_analysis(
         Field(
             description="Tool calls to execute. Results are analysed together.",
             min_length=1,
+            max_length=MAX_DELEGATED_TOOL_CALLS,
         ),
     ],
     instruction: Annotated[
@@ -1238,6 +1272,11 @@ def delegate_analysis(
     """
     if not tool_calls or not instruction:
         return "Both tool_calls and instruction are required."
+    if len(tool_calls) > MAX_DELEGATED_TOOL_CALLS:
+        return (
+            f"Too many tool calls: delegate_analysis accepts at most "
+            f"{MAX_DELEGATED_TOOL_CALLS}. Split the work into smaller calls."
+        )
     runtime = current_runtime()
     if runtime.analysis_client is None or not runtime.analysis_model:
         return "Delegated analysis is not configured."

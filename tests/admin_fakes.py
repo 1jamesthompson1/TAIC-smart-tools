@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+
+def _recent_stamp(days_ago: int, hour: int, minute: int = 0) -> str:
+    """Return a UTC timestamp relative to now, in the stored format."""
+    moment = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    return moment.replace(
+        hour=hour,
+        minute=minute,
+        second=0,
+        microsecond=0,
+    ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 class FakeConversationStore:
@@ -69,8 +81,8 @@ class FakeConversationStore:
                 "conversation_title": "A test conversation",
                 "message_count": 2,
                 "user_message_count": 1,
-                "created_at": "2026-11-30 08:00:00",
-                "last_updated": "2026-11-30 08:05:00",
+                "created_at": _recent_stamp(1, 8),
+                "last_updated": _recent_stamp(1, 8, 5),
                 "deleted": False,
                 "deleted_at": "",
                 "app_version": "1.0",
@@ -82,8 +94,8 @@ class FakeConversationStore:
                 "conversation_title": "Admin test conversation",
                 "message_count": 1,
                 "user_message_count": 1,
-                "created_at": "2026-11-30 09:00:00",
-                "last_updated": "2026-11-30 09:05:00",
+                "created_at": _recent_stamp(1, 9),
+                "last_updated": _recent_stamp(1, 9, 5),
                 "deleted": False,
                 "deleted_at": "",
                 "app_version": "1.0",
@@ -95,10 +107,10 @@ class FakeConversationStore:
                 "conversation_title": "Deleted conversation",
                 "message_count": 4,
                 "user_message_count": 2,
-                "created_at": "2026-11-29 08:00:00",
-                "last_updated": "2026-11-29 08:05:00",
+                "created_at": _recent_stamp(2, 8),
+                "last_updated": _recent_stamp(2, 8, 5),
                 "deleted": True,
-                "deleted_at": "2026-11-29 09:00:00",
+                "deleted_at": _recent_stamp(2, 9),
                 "app_version": "1.0",
                 "db_version": "1",
             },
@@ -189,8 +201,8 @@ class FakeSearchStore:
                 "relevant_results": 4,
                 "has_error": False,
                 "error_message": "",
-                "search_timestamp": "2026-11-30 08:10:00",
-                "created_at": "2026-11-30 08:10:00",
+                "search_timestamp": _recent_stamp(1, 8, 10),
+                "created_at": _recent_stamp(1, 8, 10),
                 "blob_name": "testuser/search-1.json",
                 "app_version": "1.0",
             },
@@ -203,8 +215,8 @@ class FakeSearchStore:
                 "relevant_results": 0,
                 "has_error": True,
                 "error_message": "TimeoutError: embedding timed out",
-                "search_timestamp": "2026-11-30 08:11:00",
-                "created_at": "2026-11-30 08:11:00",
+                "search_timestamp": _recent_stamp(1, 8, 11),
+                "created_at": _recent_stamp(1, 8, 11),
                 "blob_name": "testuser/search-2.json",
                 "app_version": "1.0",
             },
@@ -253,7 +265,7 @@ class FakeTraceService:
             {
                 "trace_id": self.trace_id,
                 "span_id": self.span_id,
-                "timestamp": "2026-11-30T08:00:00Z",
+                "timestamp": _recent_stamp(1, 8).replace(" ", "T") + "Z",
                 "history_length": 1,
                 "input_tokens": 100_000,
                 "output_tokens": 50_000,

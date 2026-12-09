@@ -14,3 +14,13 @@ repos:
   rev: 4.0.1
   hooks:
     - id: nb-clean
+- repo: local
+  hooks:
+    # Keep the committed TypeDoc output in sync with frontend/src. Requires
+    # `npm ci` in frontend/; CI enforces the same check.
+    - id: frontend-api-docs
+      name: Regenerate frontend API reference
+      entry: npm --prefix frontend run docs:api
+      language: system
+      pass_filenames: false
+      files: ^frontend/(src/.*\.(ts|tsx)|typedoc\.json)$

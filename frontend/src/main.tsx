@@ -1,3 +1,8 @@
+/**
+ * Browser entry point: mounts the React application into `#root`.
+ *
+ * @module
+ */
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";

@@ -14,20 +14,33 @@ from backend.searching import SearchParams
 
 
 @pytest.mark.skipif(
-    not os.getenv("TEST_USE_REAL_SERVICES"),
+    os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
     reason="Requires real services",
 )
 def test_conversation_save_and_load(mock_assistant):
     """Test saving and loading conversations."""
-    # Create a conversation
+    # Create a conversation snapshot (the canonical content blob)
     conversation_id = str(uuid.uuid4())
     history = ConversationHistory([])
     history.add_message("user", "Test question")
     history.add_message("assistant", "Test answer")
 
     username = "testuser"
+    conversation_store.blob_store.store_snapshot_blob(
+        username,
+        conversation_id,
+        {
+            "messages": [
+                {"id": "u1", "role": "user", "content": "Test question"},
+                {"id": "a1", "role": "assistant", "content": "Test answer"},
+            ],
+            "state": None,
+            "interrupt": None,
+            "session_state": None,
+        },
+    )
 
-    # Save conversation
+    # Save conversation metadata
     success = conversation_store.create_or_update_conversation(
         username=username,
         conversation_id=conversation_id,
@@ -50,7 +63,7 @@ def test_conversation_save_and_load(mock_assistant):
 
 
 @pytest.mark.skipif(
-    not os.getenv("TEST_USE_REAL_SERVICES"),
+    os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
     reason="Requires real services",
 )
 def test_knowledge_search_logging():

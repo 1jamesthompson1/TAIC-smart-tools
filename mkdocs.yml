@@ -42,7 +42,7 @@ plugins:
         python:
           options:
             docstring_style: google
-            show_source: true
+            show_source: false
             show_root_heading: true
             show_root_full_path: false
             show_symbol_type_heading: true
@@ -92,14 +92,36 @@ nav:
       - Getting Started: developer-guide/getting-started.md
       - Architecture: developer-guide/architecture.md
       - Frontend Architecture: developer-guide/frontend-architecture.md
-      - Conversation Owner Migration: developer-guide/owner-migration.md
       - Contributing: developer-guide/contributing.md
   - API Reference:
       - Overview: api/index.md
-      - Assistant: api/assistant.md
-      - Assistant Tools: api/assistanttools.md
+      - Application and HTTP API: api/application.md
+      - Assistant and Tools: api/assistant.md
+      - Conversations and AG-UI: api/conversations.md
       - Searching: api/searching.md
-      - Utilities: api/utilities.md
+      - Storage: api/storage.md
+      - Admin Console: api/admin.md
+      - Platform Utilities: api/utilities.md
+      - Frontend:
+          - Overview: api/frontend/index.md
+          - api.ts: api/frontend/api/index.md
+          - App.tsx: api/frontend/App/index.md
+          - components/AdminLayout.tsx: api/frontend/components/AdminLayout/index.md
+          - components/AssistantThread.tsx: api/frontend/components/AssistantThread/index.md
+          - components/ActivityStepCard.tsx: api/frontend/components/ActivityStepCard/index.md
+          - components/ConfirmDialog.tsx: api/frontend/components/ConfirmDialog/index.md
+          - components/Layout.tsx: api/frontend/components/Layout/index.md
+          - components/Spinner.tsx: api/frontend/components/Spinner/index.md
+          - format.ts: api/frontend/format/index.md
+          - fuzzy.ts: api/frontend/fuzzy/index.md
+          - main.tsx: api/frontend/main/index.md
+          - pages/Chat.tsx: api/frontend/pages/Chat/index.md
+          - pages/ConversationDetail.tsx: api/frontend/pages/ConversationDetail/index.md
+          - pages/Conversations.tsx: api/frontend/pages/Conversations/index.md
+          - pages/Dashboard.tsx: api/frontend/pages/Dashboard/index.md
+          - pages/Search.tsx: api/frontend/pages/Search/index.md
+          - pages/Searches.tsx: api/frontend/pages/Searches/index.md
+          - types.ts: api/frontend/types/index.md
 
 extra:
   social:

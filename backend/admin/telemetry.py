@@ -16,17 +16,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from backend.azure_ai import get_credential
-from backend.usage import TokenUsage
+from backend.usage import TokenUsage, calculate_cost
 
 logger = logging.getLogger(__name__)
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 try:
     DEFAULT_TRACE_DAYS = int(os.getenv("APP_INSIGHTS_TRACE_DAYS", "90"))
@@ -35,20 +32,6 @@ except ValueError:
 CACHE_SECONDS = 60
 
 
-def _configured_nzd_rate() -> float:
-    """Return the configured USD-to-NZD conversion rate.
-
-    Returns:
-        float: Positive rate, falling back to 1.84 when unset or invalid.
-    """
-    try:
-        value = float(os.getenv("NZD_PER_USD", "1.84"))
-    except ValueError:
-        return 1.84
-    return value if value > 0 else 1.84
-
-
-NZD_PER_USD = _configured_nzd_rate()
 _TOKEN_SCOPE = "https://api.applicationinsights.io/.default"  # noqa: S105
 _QUERY_URL = "https://api.applicationinsights.io/v1/apps/{app_id}/query"
 _UUID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
@@ -274,11 +257,15 @@ def _chat_rows(
     query = f"""
 let turns = union traces, dependencies, requests
 | where timestamp > ago({int(days)}d)
-| where name == "taic.turn"
+| where name == "taic.turn" or name startswith "invoke_agent"
 | extend conversation_id=tostring(customDimensions["gen_ai.conversation.id"])
 | where isnotempty(conversation_id)
 {conversation_filter}
-| distinct operation_Id, conversation_id, turn_span_id=id, turn_timestamp=timestamp, history_length=toint(customDimensions["taic.history.length"]);
+| summarize
+    turn_span_id=arg_min(id, timestamp),
+    turn_timestamp=min(timestamp),
+    history_length=max(toint(customDimensions["taic.history.length"]))
+  by operation_Id, conversation_id;
 let chats = union traces, dependencies, requests
 | where timestamp > ago({int(days)}d)
 | where name startswith "chat "
@@ -484,211 +471,3 @@ def conversation_query_for(conversation_id: str) -> str:
         f'"{conversation_id}"\n'
         "| order by timestamp asc"
     )
-
-
-PRICE_VERIFIED = "2026-11-30"
-DEFAULT_MODEL = "gpt-6-luna"
-DEFAULT_LONG_CONTEXT_INPUT_TOKENS = 272_000
-DEFAULT_LONG_CONTEXT_INPUT_MULTIPLIER = 2.0
-DEFAULT_LONG_CONTEXT_OUTPUT_MULTIPLIER = 1.5
-
-# Public OpenAI list prices in USD per million tokens. GPT-6 Luna was checked
-# against the public pricing page on 2026-11-30.
-MODEL_PRICES = {
-    "gpt-6-luna": (0.10, 0.50, 0.01, 0.125),
-    "gpt-5": (1.25, 10.00, 0.125, 1.5625),
-    "gpt-5-mini": (0.25, 2.00, 0.025, 0.3125),
-}
-
-
-@dataclass(frozen=True)
-class ModelPrice:
-    """Public list price for one model."""
-
-    input_per_million: float
-    output_per_million: float
-    cached_input_per_million: float
-    cache_write_per_million: float
-
-
-def _env_float(name: str, default: float | None = None) -> float | None:
-    """Read a float from the environment.
-
-    Args:
-        name: Environment variable name.
-        default: Value when the variable is absent or invalid.
-
-    Returns:
-        float | None: Parsed value.
-    """
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
-def _model_key(model: str | None) -> str:
-    """Return a normalised model key used by the price table.
-
-    Args:
-        model: Model/deployment name.
-
-    Returns:
-        str: Lower-case model key.
-    """
-    return (model or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL).strip().lower()
-
-
-def resolve_model_price(model: str | None = None) -> tuple[ModelPrice, str]:
-    """Resolve list price for a model, allowing environment overrides.
-
-    Environment overrides are useful when Azure pricing, a regional uplift, or
-    a negotiated rate differs from the public OpenAI list price.
-
-    Args:
-        model: Model/deployment name.
-
-    Returns:
-        tuple[ModelPrice, str]: Price and the model key it came from.
-    """
-    key = _model_key(model)
-    # Prefer the most specific model prefix: "gpt-5-mini" must not match
-    # "gpt-5" merely because gpt-5 appears first in the price table.
-    pricing_key = max(
-        (name for name in MODEL_PRICES if key.startswith(name)),
-        key=len,
-        default=DEFAULT_MODEL,
-    )
-    input_rate, output_rate, cached_rate, write_rate = MODEL_PRICES[pricing_key]
-    input_rate = _env_float("OPENAI_INPUT_COST_PER_MILLION", input_rate)
-    output_rate = _env_float("OPENAI_OUTPUT_COST_PER_MILLION", output_rate)
-    cached_rate = _env_float("OPENAI_CACHED_INPUT_COST_PER_MILLION", cached_rate)
-    write_rate = _env_float("OPENAI_CACHE_WRITE_COST_PER_MILLION", write_rate)
-    return (
-        ModelPrice(
-            input_per_million=float(input_rate or 0),
-            output_per_million=float(output_rate or 0),
-            cached_input_per_million=float(cached_rate or 0),
-            cache_write_per_million=float(write_rate or 0),
-        ),
-        pricing_key,
-    )
-
-
-def calculate_cost(  # noqa: PLR0914
-    usage: TokenUsage | Mapping[str, Any],
-    model: str | None = None,
-) -> dict[str, Any]:
-    """Calculate list-price cost from recorded token usage.
-
-    Args:
-        usage: Canonical usage, or a mapping containing token counters.
-        model: Model/deployment name. Defaults to ``OPENAI_MODEL``.
-
-    Returns:
-        dict[str, Any]: Cost breakdown and pricing metadata.
-    """
-    if not isinstance(usage, TokenUsage):
-        usage = TokenUsage.from_mapping(usage)
-    input_tokens = usage.input_tokens
-    output_tokens = usage.output_tokens
-    cached_tokens = min(usage.cached_input_tokens, input_tokens)
-    cache_write_tokens = min(
-        usage.cache_write_tokens,
-        max(input_tokens - cached_tokens, 0),
-    )
-    total_tokens = usage.total_tokens
-    price, pricing_key = resolve_model_price(model)
-    long_context_limit = int(
-        _env_float(
-            "OPENAI_LONG_CONTEXT_THRESHOLD",
-            DEFAULT_LONG_CONTEXT_INPUT_TOKENS,
-        )
-        or DEFAULT_LONG_CONTEXT_INPUT_TOKENS,
-    )
-    long_context = input_tokens > long_context_limit
-    input_multiplier = (
-        _env_float(
-            "OPENAI_LONG_CONTEXT_INPUT_MULTIPLIER",
-            DEFAULT_LONG_CONTEXT_INPUT_MULTIPLIER,
-        )
-        if long_context
-        else 1.0
-    ) or 1.0
-    output_multiplier = (
-        _env_float(
-            "OPENAI_LONG_CONTEXT_OUTPUT_MULTIPLIER",
-            DEFAULT_LONG_CONTEXT_OUTPUT_MULTIPLIER,
-        )
-        if long_context
-        else 1.0
-    ) or 1.0
-    region_multiplier = _env_float("OPENAI_COST_REGION_MULTIPLIER", 1.0) or 1.0
-
-    uncached_tokens = max(input_tokens - cached_tokens - cache_write_tokens, 0)
-    input_cost = (
-        (
-            uncached_tokens * price.input_per_million
-            + cached_tokens * price.cached_input_per_million
-            + cache_write_tokens * price.cache_write_per_million
-        )
-        * input_multiplier
-        * region_multiplier
-        / 1_000_000
-    )
-    output_cost = (
-        output_tokens
-        * price.output_per_million
-        * output_multiplier
-        * region_multiplier
-        / 1_000_000
-    )
-
-    return {
-        "available": total_tokens > 0,
-        "reason": ""
-        if total_tokens
-        else "No token usage was recorded for this conversation.",
-        "currency": "USD",
-        "model": model or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL,
-        "pricing_model": pricing_key,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": total_tokens,
-        "cached_input_tokens": cached_tokens,
-        "cache_write_tokens": cache_write_tokens,
-        "reasoning_output_tokens": usage.reasoning_output_tokens,
-        "uncached_input_tokens": uncached_tokens,
-        "input_cost_usd": round(input_cost, 8),
-        "output_cost_usd": round(output_cost, 8),
-        "total_cost_usd": round(input_cost + output_cost, 8),
-        "nzd_per_usd": NZD_PER_USD,
-        "input_cost_nzd": round(input_cost * NZD_PER_USD, 8),
-        "output_cost_nzd": round(output_cost * NZD_PER_USD, 8),
-        "total_cost_nzd": round((input_cost + output_cost) * NZD_PER_USD, 8),
-        "input_cost_per_million": price.input_per_million,
-        "output_cost_per_million": price.output_per_million,
-        "cached_input_cost_per_million": price.cached_input_per_million,
-        "cache_write_cost_per_million": price.cache_write_per_million,
-        "long_context": long_context,
-        "long_context_threshold": long_context_limit,
-        "input_multiplier": input_multiplier,
-        "output_multiplier": output_multiplier,
-        "region_multiplier": region_multiplier,
-        "price_verified": PRICE_VERIFIED,
-        "price_source": (
-            "OpenAI public list price for GPT-6 Luna: $0.10 input, $0.50 output, "
-            "$0.01 cached input, $0.125 cache write per 1M tokens. Requests over "
-            "272K input tokens use 2x input/cache and 1.5x output rates."
-        ),
-        "note": (
-            "Calculated from recorded provider token usage, including delegated "
-            "analysis. Embedding, title generation, and search charges are not "
-            "included. Set OPENAI_*_COST_PER_MILLION or "
-            "OPENAI_COST_REGION_MULTIPLIER when contract or regional pricing "
-            "differs."
-        ),
-    }

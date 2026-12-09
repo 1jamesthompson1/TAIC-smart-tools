@@ -18,7 +18,7 @@ class TestSearching:
     DEFAULT_SEARCH_LIMIT = 10
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @staticmethod
@@ -30,7 +30,7 @@ class TestSearching:
         assert hasattr(mock_searcher, "last_updated")
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @pytest.mark.parametrize("search_type", ["fts", "vector"])
@@ -56,7 +56,7 @@ class TestSearching:
         assert len(results) <= self.DEFAULT_SEARCH_LIMIT
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @pytest.mark.parametrize("search_type", ["fts", "vector"])
@@ -81,7 +81,7 @@ class TestSearching:
         assert len(results) == self.DEFAULT_SEARCH_LIMIT
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @pytest.mark.parametrize(
@@ -115,7 +115,7 @@ class TestSearching:
                 assert results["year"].between(year_range[0], year_range[1]).all()
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @pytest.mark.parametrize("relevance", [0.1, 0.5, 0.8])
@@ -150,7 +150,7 @@ class TestSearching:
         assert (results["relevance"] >= relevance).all()
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     def test_empty_search_results(self, mock_searcher: Searcher):
@@ -173,7 +173,7 @@ class TestSearching:
         assert info["total_results"] == 0
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     def test_search_performance(self, mock_searcher):
@@ -199,7 +199,7 @@ class TestSearching:
         assert runtime < expected_runtime, f"Search took too long: {runtime} seconds"
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     def test_large_result_set(self, mock_searcher):
