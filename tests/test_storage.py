@@ -8,26 +8,50 @@ import pandas as pd
 import plotly.express as px
 import pytest
 
-from app import conversation_store, knowledge_search_store
-from backend.Assistant import CompleteHistory
-from backend.Searching import SearchParams
+from backend.conversation import ConversationHistory
+from backend.searching import SearchParams
+
+
+@pytest.fixture(scope="session")
+def conversation_store(client):
+    """Return the initialized conversation metadata store."""
+    return client.app.state.services.conversation_store
+
+
+@pytest.fixture(scope="session")
+def knowledge_search_store(client):
+    """Return the initialized knowledge-search metadata store."""
+    return client.app.state.services.knowledge_search_store
 
 
 @pytest.mark.skipif(
-    not os.getenv("TEST_USE_REAL_SERVICES"),
+    os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
     reason="Requires real services",
 )
-def test_conversation_save_and_load(mock_assistant):
+def test_conversation_save_and_load(mock_assistant, conversation_store):
     """Test saving and loading conversations."""
-    # Create a conversation
+    # Create a conversation snapshot (the canonical content blob)
     conversation_id = str(uuid.uuid4())
-    history = CompleteHistory([])
+    history = ConversationHistory([])
     history.add_message("user", "Test question")
     history.add_message("assistant", "Test answer")
 
     username = "testuser"
+    conversation_store.blob_store.store_snapshot_blob(
+        username,
+        conversation_id,
+        {
+            "messages": [
+                {"id": "u1", "role": "user", "content": "Test question"},
+                {"id": "a1", "role": "assistant", "content": "Test answer"},
+            ],
+            "state": None,
+            "interrupt": None,
+            "session_state": None,
+        },
+    )
 
-    # Save conversation
+    # Save conversation metadata
     success = conversation_store.create_or_update_conversation(
         username=username,
         conversation_id=conversation_id,
@@ -50,10 +74,10 @@ def test_conversation_save_and_load(mock_assistant):
 
 
 @pytest.mark.skipif(
-    not os.getenv("TEST_USE_REAL_SERVICES"),
+    os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
     reason="Requires real services",
 )
-def test_knowledge_search_logging():
+def test_knowledge_search_logging(knowledge_search_store):
     """Test that knowledge searches are logged."""
     searches = knowledge_search_store.get_user_search_history("testuser")
     pre_number = len(searches)

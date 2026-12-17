@@ -1,50 +1,43 @@
-# User Guide Overview
+# User Guide
 
-This guide will help you get started with TAIC Smart Tools.
+TAIC Smart Tools gives you an AI assistant and a knowledge search over
+investigation reports from TAIC, ATSB, and TSB.
 
-[Back to smart tools](/tools){ .md-button }
+## Quick start
 
-## Available Tools
+1. Open the application and sign in with your organisation account.
+2. Choose **Assistant** or **Search**.
+3. Ask a question or enter a search, then refine from there.
+
+## What each tool does
 
 ### Smart Assistant
 
-The Smart Assistant is an AI-powered conversational interface that can:
+An AI assistant that can search the report database, read reports, analyse
+results, and explain what it found. Use it for questions such as “compare these
+safety issues” or “summarise this report”.
 
-- Answer questions about transport accident investigation
-- Search through TAIC, ATSB, and TSB documents
-- Read and analyze specific reports
-- Maintain conversation context across multiple interactions
-
-[Learn more about the Smart Assistant →](assistant.md)
+[Open the Smart Assistant guide →](assistant.md)
 
 ### Knowledge Search
 
-The Knowledge Search tool provides:
+A direct search over the report database. It supports meaning-based search,
+exact text search, filters, result graphs, and export.
 
-- Semantic search across investigation reports
-- Advanced filtering by document type, agency, year, and mode
-- Visual analytics and insights
-- Export capabilities for search results
+[Open the Knowledge Search guide →](search.md)
 
-[Learn more about Knowledge Search →](search.md)
+### Underlying database
 
-### Underlying Database
-
-Both tools search across a database of investigation reports from TAIC, ATSB, and TSB — including report sections, safety issues, recommendations, and summaries.
+Both tools use the same database of report sections, summaries, safety issues,
+and recommendations from TAIC, ATSB, and TSB.
 
 [Learn about the database →](database.md)
 
-## Getting Started
+## Good habits
 
-1. **Access the Application**: Navigate to your organization's deployment URL
-2. **Authenticate**: Log in using your Azure AD credentials
-3. **Choose a Tool**: Select either the Smart Assistant or Knowledge Search
-4. **Start Exploring**: Begin asking questions or searching documents
+- Be specific: include report IDs, dates, document types, or transport modes.
+- Ask follow-up questions inside the same conversation.
+- Treat AI answers as a starting point and check the cited reports.
 
-## System Requirements
-
-The application works best with:
-
-- Modern web browser (Chrome, Firefox, Safari, Edge)
-- Stable internet connection
-- Screen resolution of 1280x720 or higher
+A conversation keeps its own context. The assistant cannot see an earlier
+conversation unless you paste that information into the current one.

@@ -1,0 +1,37 @@
+# Run: npx promptfoo@latest eval -c promptfooconfig.yaml --no-cache
+# View: npx promptfoo@latest view
+
+description: TAIC smart assistant evals
+
+prompts:
+  - "{{query}}"
+
+providers:
+  - id: file://evals/provider.py
+    label: taic-assistant
+    config:
+      # Use the app's virtualenv. On Windows use .venv/Scripts/python.exe.
+      pythonExecutable: .venv/bin/python
+
+defaultTest:
+  options:
+    # Reuse the app's Azure Entra authentication for llm-rubric grading.
+    provider:
+      id: file://evals/judge_provider.py
+      config:
+        pythonExecutable: .venv/bin/python
+
+evaluateOptions:
+  cache: false
+
+commandLineOptions:
+  maxConcurrency: 1
+
+tracing:
+  enabled: true
+  otlp:
+    http:
+      enabled: true
+      port: 4318
+
+tests: file://evals/cases/fume_events.yaml

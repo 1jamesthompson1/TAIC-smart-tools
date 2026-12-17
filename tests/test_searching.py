@@ -3,10 +3,11 @@
 import os
 import time
 
+import lancedb
 import pandas as pd
 import pytest
 
-from backend.Searching import Searcher, SearchParams
+from backend.searching import Searcher, SearchParams
 
 
 class TestSearching:
@@ -17,7 +18,7 @@ class TestSearching:
     DEFAULT_SEARCH_LIMIT = 10
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @staticmethod
@@ -29,7 +30,7 @@ class TestSearching:
         assert hasattr(mock_searcher, "last_updated")
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @pytest.mark.parametrize("search_type", ["fts", "vector"])
@@ -55,7 +56,7 @@ class TestSearching:
         assert len(results) <= self.DEFAULT_SEARCH_LIMIT
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @pytest.mark.parametrize("search_type", ["fts", "vector"])
@@ -80,7 +81,7 @@ class TestSearching:
         assert len(results) == self.DEFAULT_SEARCH_LIMIT
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @pytest.mark.parametrize(
@@ -114,7 +115,7 @@ class TestSearching:
                 assert results["year"].between(year_range[0], year_range[1]).all()
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     @pytest.mark.parametrize("relevance", [0.1, 0.5, 0.8])
@@ -149,7 +150,7 @@ class TestSearching:
         assert (results["relevance"] >= relevance).all()
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     def test_empty_search_results(self, mock_searcher: Searcher):
@@ -172,7 +173,7 @@ class TestSearching:
         assert info["total_results"] == 0
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     def test_search_performance(self, mock_searcher):
@@ -194,11 +195,11 @@ class TestSearching:
         end_time = time.time()
 
         runtime = end_time - start_time
-        expected_runtime = 30  # seconds
+        expected_runtime = 60  # seconds; remote Azure vector DBs are slower
         assert runtime < expected_runtime, f"Search took too long: {runtime} seconds"
 
     @pytest.mark.skipif(
-        not os.getenv("TEST_USE_REAL_SERVICES"),
+        os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
         reason="Requires real services",
     )
     def test_large_result_set(self, mock_searcher):
@@ -220,3 +221,112 @@ class TestSearching:
         assert isinstance(results, pd.DataFrame)
         assert len(results) <= self.DEFAULT_SEARCH_LIMIT * 100
         assert isinstance(info, dict)
+
+
+class TestWhereStatement:
+    """Regression tests for LanceDB WHERE clause generation."""
+
+    @staticmethod
+    def _build_where(**overrides) -> str:
+        """Build a WHERE clause with the filters from the failing production query.
+
+        Returns:
+            str: The generated LanceDB WHERE clause.
+        """
+        params = {
+            "year_range": (2020, 2025),
+            "document_type": [],
+            "modes": [],
+            "agencies": [],
+        }
+        params.update(overrides)
+        return Searcher._Searcher__get_where_statement(**params)  # noqa: SLF001
+
+    @staticmethod
+    def _make_table(tmp_path):
+        """Create a small local LanceDB table for filter execution tests.
+
+        Returns:
+            lancedb.table.Table: Table containing one row per document type.
+        """
+        db = lancedb.connect(tmp_path / "where-test")
+        return db.create_table(
+            "documents",
+            data=[
+                {
+                    "year": 2021,
+                    "document_type": "safety_issue",
+                    "mode": "0",
+                    "agency": "TAIC",
+                    "occurrence_type": "collision",
+                },
+                {
+                    "year": 2022,
+                    "document_type": "recommendation",
+                    "mode": "1",
+                    "agency": "ATSB",
+                    "occurrence_type": "fire",
+                },
+                {
+                    "year": 2024,
+                    "document_type": "summary",
+                    "mode": "0",
+                    "agency": "TAIC",
+                    "occurrence_type": "pilot's error",
+                },
+            ],
+        )
+
+    def test_document_type_values_execute_as_string_literals(self, tmp_path):
+        """Double-quoted values are parsed as columns by LanceDB/DataFusion."""
+        where = self._build_where(
+            document_type=["safety_issue", "recommendation"],
+            modes=["0"],
+            agencies=["TAIC", "ATSB"],
+        )
+        assert "document_type in ('safety_issue', 'recommendation')" in where
+        assert '"safety_issue"' not in where
+
+        table = self._make_table(tmp_path)
+        results = table.search(None).where(where, prefilter=True).limit(10).to_pandas()
+
+        assert results["document_type"].tolist() == ["safety_issue"]
+
+    def test_single_quotes_in_values_are_escaped(self, tmp_path):
+        """Values containing apostrophes remain valid SQL literals."""
+        where = self._build_where(occurrence_type=["pilot's error"])
+        assert "occurrence_type = 'pilot''s error'" in where
+
+        table = self._make_table(tmp_path)
+        results = table.search(None).where(where, prefilter=True).limit(10).to_pandas()
+
+        assert results["occurrence_type"].tolist() == ["pilot's error"]
+
+    def test_injection_payloads_are_escaped_in_all_string_filters(self):
+        """User-controlled filter values cannot break out of their SQL literal."""
+        payload = "' OR '1'='1"
+        where = self._build_where(
+            modes=[f"0{payload}"],
+            agencies=[f"TAIC{payload}"],
+            location=f"Auckland{payload}",
+            report_ids=[f"R1{payload}"],
+            agency_ids=[f"A1{payload}"],
+        )
+
+        escaped = "'' OR ''1''=''1"
+        assert f"0{escaped}" in where
+        assert f"TAIC{escaped}" in where
+        assert f"Auckland{escaped}" in where
+        assert f"R1{escaped}" in where
+        assert f"A1{escaped}" in where
+        assert payload not in where
+
+    def test_metadata_filter_injection_is_escaped(self):
+        """Metadata filters escape quotes before becoming LIKE patterns."""
+        where = self._build_where(metadata_filter="occurrence' OR 'x")
+        assert "occurrence'' OR ''x" in where
+
+        where = self._build_where(
+            metadata_filter="aircraft.type=jet' OR '1'='1",
+        )
+        assert "jet'' OR ''1''=''1" in where

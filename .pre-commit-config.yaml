@@ -1,4 +1,10 @@
+default_install_hook_types: [pre-commit, commit-msg]
 repos:
+- repo: https://github.com/compilerla/conventional-pre-commit
+  rev: v3.6.0
+  hooks:
+    - id: conventional-pre-commit
+      stages: [commit-msg]
 - repo: https://github.com/astral-sh/ruff-pre-commit
   # Ruff version. Keep in sync with pyproject.toml and .github/workflows/ci.yml.
   rev: v0.15.21
@@ -14,3 +20,13 @@ repos:
   rev: 4.0.1
   hooks:
     - id: nb-clean
+- repo: local
+  hooks:
+    # Keep the committed TypeDoc output in sync with frontend/src. Requires
+    # `npm ci` in frontend/; CI enforces the same check.
+    - id: frontend-api-docs
+      name: Regenerate frontend API reference
+      entry: npm --prefix frontend run docs:api
+      language: system
+      pass_filenames: false
+      files: ^frontend/(src/.*\.(ts|tsx)|typedoc\.json)$

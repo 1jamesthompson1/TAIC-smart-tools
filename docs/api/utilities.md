@@ -1,26 +1,22 @@
+# Platform Utilities
 
-# Utilities
+Smaller backend modules shared across the application: Azure authentication and
+observability, canonical token usage, and version/environment resolution.
 
-There are a number of smaller utility modules that provide functionality for the backend.
+## `backend.azure_ai`
 
-## Version
-
-The Version module manages application versioning and compatibility.
-
-::: backend.Version
+::: backend.azure_ai
     options:
-      show_root_heading: true
-      show_source: true
       heading_level: 2
-      summary: true
 
-## Storage
+## `backend.usage`
 
-The Storage module handles all Azure Storage interactions.
-
-::: backend.Storage
+::: backend.usage
     options:
-      show_root_heading: true
-      show_source: true
       heading_level: 2
-      summary: true
+
+## `backend.version`
+
+::: backend.version
+    options:
+      heading_level: 2

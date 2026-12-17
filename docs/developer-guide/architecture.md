@@ -5,25 +5,168 @@ High-level overview of TAIC Smart Tools architecture.
 ## Components
 
 ### Frontend
-- **Gradio UI**: User interface with chat and search interfaces
-- **FastAPI**: Backend API and routing layer
+- **React + TypeScript SPA**: Unified assistant chat, knowledge search, and
+  admin console served by FastAPI at `/`
+- **FastAPI**: JSON/AG-UI API, admin JSON API, Easy Auth claim handling, and
+  SPA routing
+- **Zensical**: Generated documentation site at `/documentation`
 
 ### Backend Modules
 
-#### Assistant (`backend/Assistant.py`)
-Manages AI conversations using Azure OpenAI. Key classes:
+#### Assistant (`backend/assistant.py`)
+Manages AI conversations using Azure OpenAI and Microsoft Agent Framework. Key
+pieces:
 
-- `CompleteHistory`: Conversation history management
-- `AssistantPrompts`: System prompt generation
-- `Assistant`: Main orchestrator for AI interactions
+- `ConversationHistory`: Typed display transcript with persistence adapters and
+  reasoning/tool card mutations used when mirroring an AG-UI snapshot.
+- `AssistantPrompts`: System prompt generation.
+- `Assistant`: Owns the shared OpenAI client, tool list, and the long-lived
+  Agent Framework agent used by the AG-UI endpoint. Agent Framework owns the
+  model/tool loop; the application passes plain Python functions as tools.
 
-#### AssistantTools (`backend/AssistantTools.py`)
+The web UI groups each turn’s reasoning and tool calls into one collapsible
+activity block.
+
+#### Azure AI (`backend/azure_ai.py`)
+Owns the app-wide Azure integrations: Microsoft Entra authentication for Azure
+OpenAI, the OpenAI SDK client, and OpenTelemetry → Azure Monitor Application
+Insights tracing.
+
+Tracing details:
+
+- Agent Framework emits native agent, model, and tool spans.
+- A `taic.turn` span groups one user turn and carries the GenAI attributes,
+  including `gen_ai.conversation.id`. Child spans share the root
+  `operation_Id`, so a conversation can be reconstructed without process-global
+  state.
+- Delegated analysis and its nested tool calls create child spans with their
+  token usage, so their cost is included in per-conversation totals.
+- Prompt, model output, and tool content capture is enabled for debugging and
+  audit.
+
+#### Assistant tools (`backend/assistant_tools.py`)
+Plain Python functions the assistant can call. Their names, descriptions, and
+schemas are inferred from `Annotated` parameters and docstrings by Agent
+Framework; there are no hand-written JSON schema definitions, tool classes, or
+factory wrappers. The full tool instructions and examples live in the function
+docstrings, so they are sent to the model as the tool descriptions. The
+`search` and `analyze_results` tools share one `SearchQuery` model, and the tool
+registry is defined once in `assistant_tools.TOOLS`.
+
+Per-turn dependencies (searcher, username, and delegated-analysis
+client/model) live in a `ToolRuntime` held in a `ContextVar`. The AG-UI
+`ToolRuntimeAgent` wrapper sets the runtime around each run; ContextVars are
+task-local, so concurrent users do not share state. Delegated tool calls copy
+the same runtime into their worker threads.
+
+Statistical aggregation lives in `backend/result_analysis.py`. The
+`ResultAnalysis` class validates filters, groups, and aggregates a result frame
+without exposing those helpers as tool modules.
+
 Tools the assistant can call:
 
-- `SearchTool`: Knowledge base search
-- `DocumentationTool`: Internal docs access
+- `search`: Knowledge base search
+- `search_report_text`: Full-text report search
+- `read_report`: Read a report by report or agency ID
+- `analyze_results`: Statistics over an embedded search
+- `delegate_analysis`: Delegate tool calls and analysis to a separate model call; the nested analyst receives a compact TAIC/report-context prompt from `AssistantPrompts.delegate_system_prompt()`
+- `read_skill`: Load an investigator skill
+- `documentation`: Internal docs access
 
-#### Searching (`backend/Searching.py`)
+#### Web API and AG-UI (`backend/web_api.py`, `backend/agui_store.py`)
+The SPA talks to a JSON API under `/api`; there is no server-side HTML UI.
+`backend/web_api.py` owns session metadata, conversation listing/deletion,
+knowledge search, Excel export, and the assistant AG-UI endpoint.
+
+The assistant endpoint is the Microsoft Agent Framework AG-UI integration
+(`agent-framework-ag-ui`). `add_agent_framework_fastapi_endpoint` exposes the
+assistant at `POST /api/agent` and streams standard AG-UI events
+(`RUN_STARTED`, `REASONING_*`, `TEXT_MESSAGE_*`, `TOOL_CALL_*`,
+`MESSAGES_SNAPSHOT`, `RUN_FINISHED`) over SSE. A small `ToolRuntimeAgent`
+wrapper installs the per-request `ToolRuntime` before each agent run, so the
+existing search/report/analysis tools keep working.
+
+`backend/agui_store.py` implements an Azure-backed `AGUIThreadSnapshotStore`.
+The AG-UI thread snapshot (messages, state, interrupts, and session
+continuation) is the single canonical conversation-content blob. The sidebar,
+transcript view, and admin console derive the display history from that
+snapshot on read; no separate display blob is written or read. When `NO_LOGS`
+is enabled an in-memory snapshot store is used
+instead, so nothing is written to Azure. The authorized user scope is handed
+from the snapshot store to the tool wrapper through a local `ContextVar`, not a
+private AG-UI request key. New conversation titles are generated by an extra
+agent turn that reuses the main conversation prompt prefix. The title turn is
+not saved to the conversation.
+
+`app.py` is the composition root. `create_app()` builds the FastAPI app and
+middleware without network I/O; the lifespan initializes Azure Storage, the
+`Searcher`, and the `Assistant`, then mounts the web API, admin API, and the
+compiled SPA.
+
+#### SPA and assistant-ui frontend (`frontend/`)
+A React/TypeScript/Vite SPA served by FastAPI at `/`. The client routes are
+`/chat`, `/search`, and `/admin`. The chat page uses `@assistant-ui/react`
+primitives with the `@assistant-ui/react-ag-ui` runtime adapter and
+`@ag-ui/client` `HttpAgent`; it renders streaming text, reasoning, and
+tool-call parts without hand-written SSE parsing. The composer supports
+editing previous user messages (which removes later messages/branches),
+steering while a run is in progress, and cancelling the active run. The admin client uses the existing `/api/admin` API. Session and
+CSRF behaviour are shared across both.
+
+#### Admin console (`frontend/` + `backend/admin/api.py`)
+A React/TypeScript SPA served by FastAPI at `/admin`, backed by the JSON API
+under `/api/admin`. Server-side data helpers live in
+`backend/admin/service.py`; there is no Jinja admin in the application. The
+console is available only to signed-in users who have the fixed Entra app role
+value `TAIC.Admin`. Role values come from the Easy Auth client principal
+(`roles` or the claims-mapped role URI); there is no email allowlist.
+Authentication is provided by Azure App Service built-in authentication
+(Easy Auth); the app reads `X-MS-CLIENT-PRINCIPAL` only when
+`WEBSITE_AUTH_ENABLED=true`.
+
+- **Overview**: conversation, message, user, search, error, token, and API-cost
+  totals, plus recent conversations and errors.
+- **Conversations**: search/filter across all users, inspect a conversation
+  transcript with collapsible reasoning and tool calls, view trace IDs, token
+  usage and list-price cost, download raw JSON, soft-delete/restore, or
+  permanently purge.
+- **Searches**: review knowledge searches and surface failures.
+All mutating API routes require the session CSRF token from
+`/api/admin/session`. Admin views and mutations are written to the application
+log with the admin identity and target record. FastAPI serves the compiled SPA
+from `frontend/dist`; during frontend development, Vite serves the SPA and
+proxies `/api` and `/documentation` back to FastAPI. Sign-in and sign-out are
+handled directly by App Service Easy Auth under `/.auth/`.
+
+`backend/admin/telemetry.py` queries Application Insights by
+`gen_ai.conversation.id`. Conversation detail shows each `taic.turn` trace,
+its span ID, and token usage summed from the `chat` spans inside that turn,
+including delegated-analysis chats. Costs are calculated per model call, so
+long-context pricing is applied to each request rather than to an aggregated
+turn. The same module turns those
+provider token counts into list-price cost using the public rates for the
+resolved model (Luna, Terra, Sol, or GPT-5; see `MODEL_PRICES` in
+`backend/usage.py`).
+The admin UI displays NZD using the indicative `NZD_PER_USD` conversion
+(default `1.84`) and also shows the underlying USD list price. Nothing is
+written back to the conversation blob or Table Storage; telemetry is the
+source of truth.
+
+The querying identity needs **Monitoring Reader** on the Application Insights
+resource (locally, the `az login` user; in production, the app's managed
+identity). The connection string must contain `ApplicationId`. Query results
+are cached briefly in process memory. App Insights retention limits how far
+back the admin console can look; export to a longer-retention destination if
+cost history must be kept beyond that window. A 403 from the query API means
+the token was issued successfully but the identity lacks that role; the admin
+console reports the token's object/app ID and the configured
+`AZURE_CLIENT_ID` to make the missing assignment obvious.
+
+Token counts and list-price costing live in `backend/usage.py`
+(`TokenUsage`, `calculate_cost`, and the model price table). The admin
+telemetry, dashboard, and assistant spans all use that single module.
+
+#### Searching (`backend/searching.py`)
 Vector-based semantic search with LanceDB. Key classes:
 
 - `Searcher`: Main search interface
@@ -31,26 +174,66 @@ Vector-based semantic search with LanceDB. Key classes:
 - `SearchParams`: Search configuration
 - `GraphMaker`: Analytics visualizations
 
-#### Storage (`backend/Storage.py`)
+#### Storage (`backend/storage.py`)
 Data persistence using Azure Storage:
 
-- **Blob Storage**: Conversation/search content
-- **Table Storage**: Metadata and indexes
+- **Blob Storage**: One canonical AG-UI snapshot per conversation, plus search
+  content.
+- **Table Storage**: Conversation and search metadata, indexes, and
+  user-message counts. Token usage, cost, traces, and application exceptions
+  are not persisted here; they come from Application Insights.
 
-#### Version (`backend/Version.py`)
-Version management and compatibility checking.
+`ConversationMetadataStore.load_single_conversation()` reads the canonical
+snapshot and derives the display transcript with
+`agui_messages_to_history()`. The SPA renders the transcript from
+`conversation_entries()`.
+
+Startup initializes tables, containers, and the vector database through
+`tenacity` retries with bounded exponential backoff. The app
+exposes `/healthz` for liveness and `/readyz` for readiness; container startup
+also retries `azcopy` login/copy operations.
+
+#### Version (`backend/version.py`)
+Version management and compatibility checking. The environment is declared
+only with `APP_ENV`, and startup rejects missing or unrecognised values.
+`local`, `test`, `testing`, and `ci` are non-production; they are refused when
+the process is running on Azure. `dev`, `beta`, `staging`, and `production`
+all enforce production safeguards: secure session cookies, a required
+`SESSION_SECRET_KEY`, App Service Easy Auth (`WEBSITE_AUTH_ENABLED=true`), and
+refusal of `NO_LOGIN` and `NO_LOGS`. Non-production environments
+(`local`/`test`/`testing`/`ci`) allow `NO_LOGIN` and `NO_LOGS`; `NO_LOGIN`
+uses the synthetic `DEV_EMAIL` user with the admin role. The app-side CSRF
+session cookie expires after three days; user sign-in sessions are managed by
+Easy Auth. Local development uses `APP_ENV=local` and is
+displayed as `local`, or `local-<branch>-<commit>` when `working_files/dev.py`
+supplies git metadata. Deployed dev/beta slots display the branch/commit label;
+staging and production display the plain semver. The admin usage overview can
+filter by this stored app version and shows a per-version conversation/user
+breakdown.
+
+#### Evaluation (`evals/`)
+Promptfoo cases and providers live in `evals/`. They are developer tooling for
+assistant regression checks and are not part of the runtime container.
 
 ## Technology Stack
 
-- **Python 3.10-3.12**: Runtime
-- **Gradio + FastAPI**: UI and API framework
+- **Python 3.11-3.12**: Backend runtime
+- **FastAPI**: JSON API and application server
+- **React + TypeScript + Vite**: Unified SPA (assistant, search, admin)
+- **assistant-ui + AG-UI**: Chat UI primitives and runtime adapter
+- **Microsoft Agent Framework**: Agent loop, tool execution, and streaming
+- **Zensical + mkdocstrings**: User, developer, and API documentation
 - **Azure OpenAI**: Language model (Can be any AI model on Azure AI foundry)
+- **Azure Monitor Application Insights**: Agent traces and observability
 - **LanceDB**: Vector database
 - **Azure Storage**: Data persistence
-- **OAuth 2.0**: Authentication via Azure AD
+- **Azure App Service Easy Auth**: Microsoft Entra user authentication
 
 ## Deployment
 
-- Dockerized application
+- One Docker image containing the Python backend, compiled SPA, and
+  documentation site
+- FastAPI serves `/api`, `/chat`, `/search`, `/admin`, and `/documentation`
+  from one origin; see [Frontend Architecture](frontend-architecture.md)
 - Environment-based configuration  
 - Azure-hosted services

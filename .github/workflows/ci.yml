@@ -21,8 +21,72 @@ jobs:
         # Keep in sync with .pre-commit-config.yaml and pyproject.toml
         version: 0.15.21
 
-  test:
+  frontend:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: frontend/package-lock.json
+    - name: Install frontend dependencies
+      run: npm ci
+    - name: Build SPA frontend
+      run: npm run build
+    - name: Regenerate frontend API reference
+      run: npm run docs:api
+    - name: Check frontend API reference is current
+      working-directory: .
+      run: |
+        if [ -n "$(git status --porcelain -- docs/api/frontend)" ]; then
+          echo "Frontend API docs are stale. Run: cd frontend && npm run docs:api"
+          git status --short -- docs/api/frontend
+          exit 1
+        fi
+
+  playwright:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: frontend/package-lock.json
+    - name: Install frontend dependencies
+      run: npm ci
+    - name: Install Playwright Chromium
+      run: npx playwright install --with-deps chromium
+    - name: Build SPA frontend
+      run: npm run build
+    - name: Run Playwright end-to-end tests
+      run: npm run test:e2e
+
+  test:
+    # Fork PRs cannot request the OIDC token and must not receive the test
+    # identity. The lint job still runs for them.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      # azure/login logs in the Azure CLI, so make DefaultAzureCredential use
+      # that session instead of probing for a managed identity endpoint.
+      AZURE_TOKEN_CREDENTIALS: AzureCliCredential
+      OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+      AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+      AZURE_STORAGE_ACCOUNT_NAME: ${{ secrets.AZURE_STORAGE_ACCOUNT_NAME }}
+      CONVERSATION_CONTAINER_NAME: ${{ secrets.CONVERSATION_CONTAINER_NAME }}
+      KNOWLEDGE_SEARCH_CONTAINER_NAME: ${{ secrets.KNOWLEDGE_SEARCH_CONTAINER_NAME }}
+      CONVERSATION_METADATA_TABLE_NAME: ${{ secrets.CONVERSATION_METADATA_TABLE_NAME }}
+      KNOWLEDGE_SEARCH_LOGS_TABLE_NAME: ${{ secrets.KNOWLEDGE_SEARCH_LOGS_TABLE_NAME }}
+      VECTORDB_PATH: ${{ secrets.VECTORDB_PATH }}
+      VECTORDB_TABLE_NAME: ${{ secrets.VECTORDB_TABLE_NAME }}
 
     steps:
     - uses: actions/checkout@v4
@@ -35,15 +99,18 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@v3
 
-    - name: Download test environment file
-      run: |
-        curl -o .env "${{ secrets.TEST_ENV_URL }}"
+    - name: Azure login (OIDC, test managed identity)
+      uses: azure/login@v3
+      with:
+        client-id: ${{ secrets.AZURE_TEST_CLIENT_ID }}
+        tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+        subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
     - name: Install dependencies
       run: uv sync --dev
 
     - name: Build documentation site
-      run: uv run mkdocs build --quiet
+      run: uv run zensical build
 
     - name: Run unit tests with mocks
       run: uv run pytest tests/ -v --cov=backend --cov-report=term-missing

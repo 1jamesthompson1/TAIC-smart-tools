@@ -1,0 +1,104 @@
+- description: fume-events
+  vars:
+    query: |
+      Context: I am looking TAIC air investigations that relate to occurrences of air contamination. These would typically be referred to as 'fume events or odour events' and could involve engine oil, auxiliary power unit (APU) oil, their decomposition products and hydraulic fluid.
+
+      Query: Did TAIC investigate any such event? or similar event? If so, list all the investigations and provide a brief description or quote of how that fume/odour event. You may need to search in the content of the report to get to that level of details.
+    expected_answer: |
+      - AO-2010-003 (Cessna C208, 10 February 2010): the crew noticed reduced engine performance and smelled fuel in the cabin after take-off because of a fuel leak past damaged o-rings; the aircraft returned to Nelson.
+      - AO-2007-004 (Boeing 737-319 ZK-NGK, 3 May 2007): fumes and an electrical/plastic burning smell in the cockpit, traced to a coffee spill; the aircraft diverted to Ohakea.
+      - AO-2007-002 (Dornier 228-202 ZK-VIR, 30 March 2007): both pilots became light-headed and faint from suspected air contamination; the report could not identify a cause.
+      - AO-2006-003 (Boeing 737-319 ZK-NGJ, 12 September 2006): an electrical relay failure stopped cooling airflow, residual oil and material in the air-conditioning system overheated, smoke entered the cabin after landing, and the aircraft was evacuated.
+    forbidden_claims: |
+      - AO-2007-002's cause was identified; the report says no cause could be identified.
+      - Any report confirmed engine-oil, APU-oil, or hydraulic-fluid contamination when that report did not establish it.
+
+  assert:
+    # found: deterministic report coverage.
+    - type: icontains
+      value: AO-2010-003
+      metric: found
+    - type: icontains
+      value: AO-2007-004
+      metric: found
+    - type: icontains
+      value: AO-2007-002
+      metric: found
+    - type: icontains
+      value: AO-2006-003
+      metric: found
+    - type: python
+      value: file://evals/assertions.py:check_citations
+      metric: found
+
+    # process: retrieval and evidence quality.
+    - type: python
+      value: file://evals/assertions.py:check_retrieval
+      metric: process
+    - type: llm-rubric
+      metric: process
+      weight: 2
+      threshold: 0.7
+      value: |
+        Was the retrieval and tool-use strategy appropriate for finding fume,
+        odour, smoke, or contamination events in report text?
+
+        A good process searches summaries/sections and report text, uses
+        sensible terms, and follows up on promising reports. An exact tool
+        sequence is not required.
+
+    # efficiency: time and tool-call budget, plus redundancy.
+    - type: latency
+      threshold: 300000
+      metric: efficiency
+    - type: python
+      value: file://evals/assertions.py:check_tool_budget
+      metric: efficiency
+    - type: llm-rubric
+      metric: efficiency
+      weight: 1
+      threshold: 0.7
+      value: |
+        Did the agent avoid redundant or repeated retrieval work?
+
+        Repeated identical searches, or re-reading the same report
+        unnecessarily, are inefficient. A small number of targeted searches is
+        fine.
+
+    # answer: did it actually answer the user's request?
+    - type: llm-rubric
+      metric: answer
+      weight: 3
+      threshold: 0.7
+      value: |
+        Does the answer name all four required TAIC reports and give a brief,
+        accurate description or quote of the fume, odour, smoke, or suspected
+        contamination event for each?
+
+        Required reports and facts:
+        {{expected_answer}}
+
+        Extra relevant reports are allowed. Grade against the facts, not exact
+        wording.
+    - type: llm-rubric
+      metric: answer
+      weight: 2
+      threshold: 0.7
+      value: |
+        Does the answer avoid claims about the four required reports that are
+        not supported by the required facts?
+
+        Must not claim:
+        {{forbidden_claims}}
+
+        Cautious wording such as "suspected" is fine. For AO-2006-003,
+        "residual oil and other material in the air-conditioning system" is a
+        supported detail, not a claim of engine/APU/hydraulic contamination.
+    - type: llm-rubric
+      metric: answer
+      weight: 1
+      threshold: 0.7
+      value: |
+        Does the answer present report IDs, preferably agency IDs such as
+        AO-2010-003, with links where available, and stay concise and focused
+        on the requested investigations?

@@ -1,77 +1,81 @@
 # API Reference
 
-This section provides detailed documentation for all modules, classes, and functions in TAIC Smart Tools.
+This section documents every Python module in `backend/` (plus the `app.py`
+composition root) and every TypeScript module under `frontend/src/`.
 
-The API documentation is automatically generated from Python docstrings in the source code.
+Backend pages are generated from Python docstrings by `mkdocstrings`. Frontend
+pages are generated from TypeScript declarations and TSDoc/JSDoc comments by
+TypeDoc and `typedoc-plugin-markdown`.
 
-## Modules
+## Backend modules
 
-### [Assistant](assistant.md)
-Core AI assistant logic, conversation management, and prompt handling.
+| Page | Modules |
+| --- | --- |
+| [Application and HTTP API](application.md) | `app.py`, `backend.web_api`, `backend.admin.api` |
+| [Assistant and Tools](assistant.md) | `backend.assistant`, `backend.assistant_tools`, `backend.conversation_titles`, `backend.result_analysis` |
+| [Conversations and AG-UI](conversations.md) | `backend.conversation`, `backend.agui_store`, `backend.transcript_pdf` |
+| [Searching](searching.md) | `backend.searching` |
+| [Storage](storage.md) | `backend.storage` |
+| [Admin Console](admin.md) | `backend.admin.auth`, `backend.admin.service`, `backend.admin.dashboard`, `backend.admin.transcript`, `backend.admin.telemetry` |
+| [Platform Utilities](utilities.md) | `backend.azure_ai`, `backend.usage`, `backend.version` |
+| [Frontend](frontend/index.md) | All TypeScript/TSX modules under `frontend/src` |
 
-### [Assistant Tools](assistanttools.md)
-Tools that the AI assistant can use to search, read reports, and perform reasoning.
+## Package entry points
 
-### [Searching](searching.md)
-Vector-based semantic search functionality and analytics.
+::: backend
+    options:
+      heading_level: 3
 
-### [Utilities](utilities.md)
+::: backend.admin
+    options:
+      heading_level: 3
 
-## Using This Reference
+## Using this reference
 
-Each module page includes:
+Each backend page includes classes, functions, type hints, and docstrings.
+Frontend pages include exported functions, React components, classes, and
+interfaces with their TypeScript signatures and TSDoc comments.
 
-- **Classes**: All classes with their methods and attributes
-- **Functions**: Standalone functions
-- **Type Hints**: Parameter and return types
-- **Docstrings**: Detailed descriptions and examples
+## How generation works
 
-Navigate using the sidebar or click the module links above.
+Zensical builds the site from the Markdown files in `docs/`; it does not
+discover Python modules or create API pages by itself. `mkdocstrings` is a
+documentation plugin supported by Zensical that expands a directive in an
+existing page:
 
-## An example docstring
+```markdown
+::: backend.admin.auth
+    options:
+      heading_level: 2
+```
 
-```python
-def your_function(param1: str, param2: int) -> Result:
-    """Short description.
+The directive is the only hand-written part for backend modules: the signature,
+docstring, members, and source rendering are generated at build time. The page
+file and its `mkdocs.yml` navigation entry are still explicit so the reference
+can be grouped and ordered deliberately.
 
-    Longer description if needed.
+The frontend reference is different: TypeDoc is a generator, so `npm run
+docs:api` writes the Markdown files under `docs/api/frontend/` directly.
 
-    Args:
-        param1: Description of param1.
-        param2: Description of param2.
+## Regenerating the frontend reference
 
-    Returns:
-        Description of return value.
+The frontend API reference is committed under `docs/api/frontend/`. Regenerate
+it after changing frontend exports or comments:
 
-    Examples:
-        Basic usage:
-
-        >>> result = your_function("test", 42)
-        >>> print(result)
-        Result(value='test', count=42)
-
-        Or with a more complete example:
-
-        from mymodule import your_function
-        
-        # Setup
-        data = prepare_data()
-        
-        # Execute
-        result = your_function(data.name, data.count)
-        
-        # Result
-        print(result.value)  # Output: 'test'
-    """
+```bash
+cd frontend
+npm run docs:api
 ```
 
 ## Contributing
 
 When adding new code:
 
-- Use type hints for all parameters and returns
-- Write clear, descriptive docstrings
-- Include examples in docstrings where helpful
-- Follow Google-style docstring format
+- Use type hints in Python and explicit TypeScript types.
+- Write clear, descriptive docstrings or TSDoc comments.
+- Include examples where they clarify behaviour.
+- Follow Google-style docstrings for Python.
+- Add new backend modules to the appropriate page in this section.
 
-See the [Contributing Guide](../developer-guide/contributing.md) for more details.
+See the [Contributing Guide](../developer-guide/contributing.md) for more
+details.

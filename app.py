@@ -1,1509 +1,529 @@
-"""Main FastAPI/Gradio application for TAIC Smart Tools.
+"""Main FastAPI application for TAIC Smart Tools.
 
-Provides the web interface, authentication, AI assistant, and knowledge search functionality.
+Serves the unified React SPA, the SPA JSON/AG-UI API, and the admin API from
+one FastAPI process. User authentication is delegated to Azure App Service
+built-in authentication (Easy Auth), whose claims arrive in request headers.
+
+The app is built by :func:`create_app`. Storage, the vector database, and the
+assistant are initialized inside the FastAPI lifespan so importing the module
+never performs network I/O.
 """
 
-import ast
+import asyncio
 import logging
 import os
-import re
-import tempfile
-import traceback
-import uuid
-from datetime import datetime, timezone
+import subprocess  # noqa: S404
+import sys
+from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import dotenv
-import gradio as gr
-import pandas as pd
 import uvicorn
-from authlib.integrations.starlette_client import OAuth, OAuthError
 from azure.data.tables import TableServiceClient
-from fastapi import Depends, FastAPI, HTTPException, Request
-from gradio_rangeslider import RangeSlider
-from rich import print  # noqa: A004
-from starlette.config import Config
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
-from starlette.responses import RedirectResponse
 from starlette.staticfiles import StaticFiles
 from starlette.status import HTTP_302_FOUND
+from tenacity import (
+    before_sleep_log,
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
 
-from backend import Assistant, Searching, Storage, Version
+from backend import assistant, searching, storage
+from backend.admin import api as admin_api
+from backend.admin.service import (
+    UserIdentityError,
+    current_admin,
+    dev_email,
+    easy_auth_enabled,
+    request_user,
+)
+from backend.azure_ai import setup_observability
+from backend.version import (
+    is_production,
+    validate_environment,
+)
+from backend.web_api import NoStoreApiMiddleware, mount_web_api
 
-logging.basicConfig(level=logging.WARNING)
-
+# Structured logging: INFO for our code, WARNING for noisy deps.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
-
-# Removing excessive logging from azure sdk
+logging.getLogger("uvicorn.error").setLevel(logging.INFO)
 logging.getLogger("azure.core.pipeline.policies.http_logging_policy").setLevel(
     logging.WARNING,
 )
 logging.getLogger("azure.core").setLevel(logging.WARNING)
 logging.getLogger("azure.storage").setLevel(logging.WARNING)
 logging.getLogger("azure.data.tables").setLevel(logging.WARNING)
-dotenv.load_dotenv(override=True)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+# AG-UI logs one INFO line per streamed event and warns for every client
+# message it intentionally drops when snapshot persistence is active.
+logging.getLogger("agent_framework").setLevel(logging.WARNING)
+logging.getLogger("agent_framework_ag_ui._endpoint").setLevel(logging.WARNING)
+logging.getLogger("agent_framework_ag_ui._run_common").setLevel(logging.ERROR)
+logging.getLogger("backend.searching").setLevel(logging.INFO)
+logging.getLogger("backend.assistant_tools").setLevel(logging.INFO)
+logging.getLogger("backend.assistant").setLevel(logging.INFO)
 
-static_path = Path(__file__).parent / "static"
+# Never let a local .env override configuration injected by the platform.
+dotenv.load_dotenv(override=False)
+_log = logging.getLogger(__name__)
 
-# Setup the storage connection
-print("[bold green]✓ Initializing Azure Storage connection[/bold green]")
-connection_string = f"AccountName={os.getenv('AZURE_STORAGE_ACCOUNT_NAME')};AccountKey={os.getenv('AZURE_STORAGE_ACCOUNT_KEY')};EndpointSuffix=core.windows.net"
-client = TableServiceClient.from_connection_string(conn_str=connection_string)
-knowledgesearchlogs_table_name = os.getenv("KNOWLEDGE_SEARCH_LOGS_TABLE_NAME")
-conversation_metadata_table_name = os.getenv("CONVERSATION_METADATA_TABLE_NAME")
-conversation_container_name = os.getenv("CONVERSATION_CONTAINER_NAME")
-knowledge_search_container_name = os.getenv(
-    "KNOWLEDGE_SEARCH_CONTAINER_NAME",
-    "knowledgesearchlogs",
-)
+# Signed session cookie lifetime for the app-side CSRF token. User
+# authentication and its session lifetime are managed by App Service Easy Auth.
+SESSION_MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 
-# Check all environment variables are set
-if not all(
-    [
-        knowledgesearchlogs_table_name,
-        conversation_metadata_table_name,
-        conversation_container_name,
-    ],
-):
-    missing_vars = [
-        var
-        for var in [
-            "KNOWLEDGE_SEARCH_LOGS_TABLE_NAME",
-            "CONVERSATION_METADATA_TABLE_NAME",
-            "CONVERSATION_CONTAINER_NAME",
-        ]
-        if not locals()[var]
-    ]
-    msg = f"Missing environment variables: {', '.join(missing_vars)}"
-    raise ValueError(msg)
+PROJECT_ROOT = Path(__file__).resolve().parent
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+SPA_INDEX = FRONTEND_DIST / "index.html"
+DOCS_SITE = PROJECT_ROOT / "site"
 
-# Initialize Table Storage clients
-knowledgesearchlogs = client.create_table_if_not_exists(
-    table_name=knowledgesearchlogs_table_name,
-)
-chatlogs = client.create_table_if_not_exists(
-    table_name=conversation_metadata_table_name,
-)
-
-# Initialize Blob Storage clients
-conversation_blob_store = Storage.ConversationBlobStore(
-    connection_string,
-    conversation_container_name,
-)
-knowledge_search_blob_store = Storage.KnowledgeSearchBlobStore(
-    connection_string,
-    knowledge_search_container_name,
-)
-
-# Initialize metadata stores
-conversation_store = Storage.ConversationMetadataStore(
-    chatlogs,
-    conversation_blob_store,
-)
-knowledge_search_store = Storage.KnowledgeSearchMetadataStore(
-    knowledgesearchlogs,
-    knowledge_search_blob_store,
-)
-
-print("[bold green]✓ All storage systems initialized[/bold green]")
-
-app = FastAPI()
-
-app.mount("/static", StaticFiles(directory="static"), name="static")
-app.mount(
-    "/documentation",
-    StaticFiles(directory="site", html=True),
-    name="documentation",
-)
-
-# Azure AD OAuth settings
-AZURE_CLIENT_ID = os.getenv("CLIENT_ID")
-AZURE_CLIENT_SECRET = os.getenv("CLIENT_SECRET")
-AZURE_TENANT_ID = os.getenv("TENANT_ID")
-SECRET_KEY = os.urandom(24)
-
-config_data = {
-    "AZURE_CLIENT_ID": AZURE_CLIENT_ID,
-    "AZURE_CLIENT_SECRET": AZURE_CLIENT_SECRET,
+_SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: https:; "
+        "font-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-src 'self' data: blob:; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 }
-starlette_config = Config(environ=config_data)
-oauth = OAuth(starlette_config)
-oauth.register(
-    name="azure",
-    client_id=AZURE_CLIENT_ID,
-    client_secret=AZURE_CLIENT_SECRET,
-    server_metadata_url=f"https://login.microsoftonline.com/{AZURE_TENANT_ID}/v2.0/.well-known/openid-configuration",
-    authorize_url=f"https://login.microsoftonline.com/{AZURE_TENANT_ID}/oauth2/v2.0/authorize",
-    authorize_params=None,
-    access_token_url=f"https://login.microsoftonline.com/{AZURE_TENANT_ID}/oauth2/v2.0/token",
-    access_token_params=None,
-    refresh_token_url=None,
-    redirect_uri="/auth",
-    client_kwargs={"scope": "openid profile email"},
-)
-
-app.add_middleware(SessionMiddleware, secret_key=SECRET_KEY)
 
 
-# Dependency to get the current user
-def get_user(request: Request):
-    """Get the current user from the session, or a dev username in no-login mode.
+@dataclass
+class AppServices:
+    """Long-lived services created once during application startup."""
 
-    Developer no-login mode: return a dev username and set session.
-
-    Returns:
-        str: Username of the current user.
-
-    Raises:
-        HTTPException: If user is not authenticated (redirects to login).
-    """
-    if os.getenv("NO_LOGIN", "false").lower() == "true":
-        dev_username = os.getenv("DEV_USERNAME", "devuser")
-        # Try to ensure session user is available for code paths that read it
-        request.session["user"] = {"name": dev_username}
-        return dev_username
-
-    user = request.session.get("user")
-    if user:
-        return user["name"]
-    raise HTTPException(
-        status_code=HTTP_302_FOUND,
-        detail="Not authenticated",
-        headers={"Location": "/login-page"},
-    )
+    searching: searching.Searcher
+    assistant: assistant.Assistant
+    conversation_store: storage.ConversationMetadataStore
+    knowledge_search_store: storage.KnowledgeSearchMetadataStore
 
 
-@app.get("/")
-def public(username: str = Depends(get_user)):
-    """Redirect authenticated users to /tools, unauthenticated to login.
-
-    Returns:
-        RedirectResponse to /tools or /login-page.
-    """
-    if username:
-        return RedirectResponse(url="/tools")
-    return RedirectResponse(url="/login-page")
-
-
-@app.route("/logout")
-def logout(request: Request):
-    """Log out the current user by clearing the session.
-
-    Returns:
-        RedirectResponse to the home page.
-    """
-    request.session.pop("user", None)
-    return RedirectResponse(url="/")
-
-
-@app.route("/login")
-async def login(request: Request):
-    """Initiate Azure AD OAuth login flow.
-
-    Returns:
-        RedirectResponse to Azure AD authorization endpoint.
-    """
-    # Forcing deployed url to use https. This is because it seems to default to using http.
-    if "localhost" not in request.url.hostname and "https" not in request.url.scheme:
-        redirect_uri = "https://" + request.url.hostname + request.url_for("auth").path
-    else:
-        redirect_uri = request.url_for("auth")
-    return await oauth.azure.authorize_redirect(request, redirect_uri)
-
-
-@app.route("/auth")
-async def auth(request: Request):
-    """Handle Azure AD OAuth callback and store user in session.
-
-    Returns:
-        RedirectResponse to the home page.
-    """
-    try:
-        token = await oauth.azure.authorize_access_token(request)
-        user = await oauth.azure.parse_id_token(token, token["userinfo"]["nonce"])
-    except OAuthError:
-        return RedirectResponse(url="/")
-    request.session["user"] = user
-    return RedirectResponse(url="/")
-
-
-# =====================================================================
-#
-# Assistant UI functions
-#
-# =====================================================================
-def handle_undo(history: Assistant.CompleteHistory, undo_data: gr.UndoData):
-    """Handle undo action on a chat message.
-
-    Returns:
-        Tuple of (updated history, gradio format, last message).
-    """
-    last_message = history.undo(undo_data.index)
-    return history, history.gradio_format(), last_message
-
-
-def handle_edit(history: Assistant.CompleteHistory, edit_data: gr.EditData):
-    """Handle edit action on a chat message.
-
-    Returns:
-        Tuple of (updated history, gradio format, None, edited value).
-    """
-    history.edit(edit_data.index, edit_data.value)
-    return history, history.gradio_format(), None, edit_data.value
-
-
-def handle_example_select(
-    selection: gr.SelectData,
-    current_conversation: Assistant.CompleteHistory,
-):
-    """Handle selection of an example query.
-
-    Returns:
-        Result of handle_submit for the selected example.
-    """
-    return handle_submit(selection.value["text"], current_conversation)
-
-
-def handle_submit(
-    user_input,
-    history: Assistant.CompleteHistory = None,
-    conversation_id=None,
-):
-    """Handle submission of a user message.
-
-    Returns:
-        Tuple of (textbox, user input string, history, gradio format, conversation id).
-    """
-    if history is None:
-        history = Assistant.CompleteHistory([])
-    history.add_message("user", user_input)
-
-    if conversation_id is None:
-        conversation_id = str(uuid.uuid4())
-
-    return (
-        gr.Textbox(interactive=False, value=None),
-        user_input,
-        history,
-        history.gradio_format(),
-        conversation_id,
-    )
-
-
-def create_or_update_conversation(
-    request: gr.Request,
-    conversation_id,
-    conversation_title,
-    history: Assistant.CompleteHistory,
-):
-    """Create or update a conversation in storage.
-
-    Returns:
-        Updated conversation title, or None if history is empty.
-    """
-    if history == []:  # ignore instance when history is empty
-        return None
-
-    username = request.username
-
-    # Generate conversation title only every 3rd after the first message that
-    # the user sends
-    if (
-        len(
-            [msg for msg in history.gradio_format() if msg["role"] == "user"],
-        )
-        % 3
-        == 1
-    ):
-        conversation_title = assistant_instance.provide_conversation_title(history)
-
-    print(f"Looking at updating conversation {conversation_id} for user {username}")
-
-    if os.getenv("NO_LOGS", "false").lower() == "true":
-        print(
-            "[orange]⚠ NO_LOGS is set to true, skipping storing conversation[/orange]",
-        )
-        return conversation_title
-
-    # Clean conversation_id to just the UUID part if it has extra formatting
-    uuid_regex = (
-        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-    )
-    match = re.search(uuid_regex, conversation_id)
-    cleaned_conversation_id = match.group(0) if match else conversation_id
-
-    # Store using blob storage (JSON in blob + metadata in table)
-    success = conversation_store.create_or_update_conversation(
-        username=username,
-        conversation_id=cleaned_conversation_id,
-        history=history,
-        conversation_title=conversation_title,
-        db_version=searching_instance.db_version,
-    )
-
-    if not success:
-        print(f"[bold red]✗ Failed to store conversation {conversation_id}[/bold red]")
-
-    return conversation_title
-
-
-def get_user_conversations_metadata(request: gr.Request):
-    """Get conversation metadata for the current user.
-
-    Returns:
-        List of conversation metadata dicts.
-    """
-    username = request.username
-
-    # Get only conversation metadata (no full message history)
-    return conversation_store.get_user_conversations_metadata(username)
-
-
-def load_conversation(request: gr.Request, conversation_id: str):
-    """Load a conversation from storage.
-
-    Returns:
-        Tuple of (history, gradio format, conversation id, title, button).
-    """
-    username = request.username
-
-    print(
-        f"[orange]Loading conversation {conversation_id} for user {username}[/orange]",
-    )
-
-    # Load the full conversation with message history
-    conversation = conversation_store.load_single_conversation(
-        username,
-        conversation_id,
-    )
-    if conversation:
-        # Check version compatibility
-        stored_version = conversation.get("app_version")
-        is_compatible, version_message = Version.is_compatible(stored_version or "")
-
-        if not is_compatible:
-            print(
-                f"[bold red]⚠ Version incompatibility for conversation {conversation_id}: {version_message}[/bold red]",
-            )
-            formatted_id = f"ID: `{conversation['id']}`"
-            formatted_title = (
-                f"{conversation['conversation_title']} ⚠️ *Version Incompatible*"
-            )
-            # Return empty messages with error indication
-            error_message = {
-                "display": {
-                    "role": "assistant",
-                    "content": f"⚠️ **Version Compatibility Error**\n\n{version_message}\n\nThis conversation may not load correctly due to version differences. Consider creating a new conversation.",
-                },
-                "ai": {
-                    "role": "assistant",
-                    "content": f"⚠️ **Version Compatibility Error**\n\n{version_message}\n\nThis conversation may not load correctly due to version differences. Consider creating a new conversation.",
-                },
-            }
-            error_messages = [error_message] + conversation["messages"]
-            history = Assistant.CompleteHistory(error_messages)
-            return (
-                history,
-                history.gradio_format(),
-                formatted_id,
-                formatted_title,
-                gr.Button(
-                    visible=True,
-                ),
-            )
-
-        if version_message:  # Minor version differences
-            print(
-                f"[orange]⚠ Version warning for conversation {conversation_id}: {version_message}[/orange]",
-            )
-            # Add a subtle warning to the title but still load the conversation
-            formatted_title = f"{conversation['conversation_title']}"
-        else:
-            formatted_title = conversation["conversation_title"]
-
-        print(f"[bold green]✓ Loaded conversation {conversation_id}[/bold green]")
-
-        history = Assistant.CompleteHistory(conversation["messages"])
-
-        return (
-            history,
-            history.gradio_format(),
-            conversation["id"],
-            formatted_title,
-            gr.Button(
-                visible=True,
-            ),
-        )
-    print(f"[bold red]✗ Failed to load conversation {conversation_id}[/bold red]")
-    history = Assistant.CompleteHistory([])
-    return history, [], conversation_id, "Failed to load", gr.Button(visible=True)
-
-
-def delete_conversation(  # noqa: PLR0913, PLR0917
-    request: gr.Request,
-    current_conv: gr.State,
-    chatbot: gr.Chatbot,
-    current_conv_id: gr.State,
-    current_conv_title: gr.State,
-    to_delete: str | None,
-):
-    """Delete a conversation and clear current conversation state if needed.
-
-    Will ask the user for confirmation before calling this function.
+def _startup_retry(description: str, operation):
+    """Run startup infrastructure setup with bounded retries.
 
     Args:
-        request (gr.Request): Gradio request object containing user info.
-        current_conv (gr.State): Current conversation state.
-        chatbot (gr.Chatbot): Chatbot component to update.
-        current_conv_id (gr.State): Current conversation ID state.
-        current_conv_title (gr.State): Current conversation title state.
-        to_delete (str | None): ID of the conversation to delete, or None if cancelled.
+        description: Human-readable operation name.
+        operation: Zero-argument callable to execute.
 
     Returns:
-        Tuple of (updated conversation state, chatbot, conversation id, title, button).
+        The operation result.
     """
-    username = request.username
-
-    if current_conv_id is None:
-        new_conversation_button = gr.Button(visible=False)
-    else:
-        new_conversation_button = gr.Button(visible=True)
-
-    if to_delete is None:
-        print("[orange]Deletion of conversation cancelled by user[/orange]")
-        return (
-            current_conv,
-            chatbot,
-            current_conv_id,
-            current_conv_title,
-            new_conversation_button,
-        )
-
-    if current_conv_id == to_delete:
-        # Clear current conversation if it's the one being deleted
-        current_conv = Assistant.CompleteHistory([])
-        chatbot = gr.Chatbot(value=current_conv.gradio_format(), type="messages")
-        current_conv_id = None
-        current_conv_title = None
-        new_conversation_button = gr.Button(visible=False)
-
-    success = conversation_store.delete_conversation(
-        username,
-        to_delete,
-    )
-
-    if success:
-        print(f"[bold green]✓ Deleted conversation {to_delete}[/bold green]")
-    else:
-        print(f"[bold red]✗ Failed to delete conversation {to_delete}[/bold red]")
-        gr.Warning("Failed to delete conversation. Try again later.")
-
-    return (
-        current_conv,
-        chatbot,
-        current_conv_id,
-        current_conv_title,
-        new_conversation_button,
-    )
+    try:
+        attempts = int(os.getenv("STARTUP_RETRY_ATTEMPTS", "5"))
+    except ValueError:
+        attempts = 5
+    try:
+        base_delay = float(os.getenv("STARTUP_RETRY_BASE_SECONDS", "2"))
+    except ValueError:
+        base_delay = 2.0
+    retrying = retry(
+        retry=retry_if_exception_type(Exception),
+        stop=stop_after_attempt(max(1, attempts)),
+        wait=wait_exponential_jitter(multiplier=base_delay, max=30),
+        before_sleep=before_sleep_log(_log, logging.WARNING),
+        reraise=True,
+    )(operation)
+    try:
+        return retrying()
+    except Exception as exc:
+        msg = f"{description} failed after {max(1, attempts)} attempt(s): {exc}"
+        raise RuntimeError(msg) from exc
 
 
-searching_instance = Searching.Searcher(
-    db_uri=os.getenv("VECTORDB_PATH"),
-    table_name=os.getenv("VECTORDB_TABLE_NAME"),
-)
+def validate_runtime_config() -> None:
+    """Enforce production safety settings before the app starts.
 
-assistant_instance = Assistant.Assistant(
-    openai_api_key=os.getenv("AZURE_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY"),
-    openai_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-    searcher=searching_instance,
-)
-
-# =====================================================================
-#
-# Knowledge search UI functions
-#
-# =====================================================================
-
-
-def get_user_search_history(request: gr.Request):
-    """Get search history for the current user.
-
-    Returns:
-        List of search history metadata dicts.
-    """
-    username = request.username
-
-    # Get only search metadata (no full detailed data)
-    searches = knowledge_search_store.get_user_search_history(username, limit=20)
-    print(f"[bold green]✓ Retrieved metadata for {len(searches)} searches[/bold green]")
-    return searches
-
-
-def load_previous_search(request: gr.Request, search_id: str):
-    """Load a previous search from storage.
-
-    Returns:
-        Tuple of search parameters, results, plots, and metadata.
-    """
-    username = request.username
-
-    print(f"[orange]Loading search {search_id} for user {username}[/orange]")
-
-    # Load the full search with detailed data
-    search_data = knowledge_search_store.load_detailed_search(username, search_id)
-    if search_data:
-        # Extract search settings from detailed data
-        results = search_data["results"]
-
-        # Return values to populate the search form
-        query = search_data["query"]
-        year_range = ast.literal_eval(search_data["year_range"])
-
-        # Map document types back to UI format
-        document_type_reverse_mapping = {
-            "safety_issue": "Safety issues",
-            "recommendation": "Safety recommendations",
-            "section": "Report sections",
-            "summary": "Report summaries",
-        }
-        mapped_document_types = ast.literal_eval(search_data["document_types"])
-        if isinstance(mapped_document_types, list):
-            document_type = [
-                document_type_reverse_mapping.get(dt, dt)
-                for dt in mapped_document_types
-            ]
-        else:
-            document_type = document_type_reverse_mapping.get(
-                mapped_document_types,
-                mapped_document_types,
-            )
-
-        mode_mapping = {
-            0: "Aviation",
-            1: "Rail",
-            2: "Maritime",
-        }
-        modes = ast.literal_eval(search_data["modes"])
-        if isinstance(modes, list):
-            modes = [mode_mapping.get(mode, mode) for mode in modes]
-        else:
-            modes = [mode_mapping.get(modes, modes)]
-        agencies = ast.literal_eval(search_data["agencies"])
-        relevance = search_data["relevance_threshold"]
-
-        plots = search_data.get("plots", {})
-
-        print(f"[bold green]✓ Loaded search {search_id}[/bold green]")
-
-        return (
-            query,
-            year_range,
-            document_type,
-            modes,
-            agencies,
-            relevance,
-            results,
-            search_data["download_dict"],
-            search_data["message"],
-            plots.get("document_type"),
-            plots.get("mode"),
-            plots.get("year"),
-            plots.get("agency"),
-            plots.get("event_type"),
-        )
-
-    print(f"[bold red]✗ Failed to load search {search_id}[/bold red]")
-
-    return (
-        "",  # query
-        [2007, datetime.now(tz=timezone.utc).year],  # year_range
-        [],  # document_type
-        [],  # modes
-        [],  # agencies
-        0.6,  # relevance
-        [],  # results
-        {},  # download_dict
-        "",  # message
-        None,  # document_type plot
-        None,  # mode plot
-        None,  # year plot
-        None,  # agency plot
-        None,  # event_type plot
-    )
-
-
-def delete_search(
-    request: gr.Request,
-    search_id_to_delete: gr.State,
-):
-    """Delete a search.
-
-    Will ask the user for confirmation before calling this function.
-    """
-    username = request.username
-
-    if search_id_to_delete is None:
-        print("[orange]Deletion of search cancelled by user[/orange]")
-        return
-
-    success = knowledge_search_store.delete_search_log(
-        username,
-        search_id_to_delete,
-    )
-
-    if success:
-        print(f"[bold green]✓ Deleted search {search_id_to_delete}[/bold green]")
-    else:
-        print(f"[bold red]✗ Failed to delete search {search_id_to_delete}[/bold red]")
-        gr.Warning("Failed to delete search. Try again later.")
-
-    return
-
-
-def create_complete_search_params(
-    query: str,
-    year_range: list,
-    document_type: list,
-    modes: list,
-    agencies: list,
-):
-    """Create complete SearchParams by filling in defaults for any missing fields.
-
-    Returns:
-        Searching.SearchParams with all fields populated.
-    """
-    search_type = (
-        "none"
-        if (not query or query is None)
-        else ("fts" if query[0] == '"' and query[-1] == '"' else "vector")
-    )
-    if search_type == "fts":
-        query = query[1:-1]  # Remove quotes for exact match search
-
-    document_type_mapping = {
-        "Safety issues": "safety_issue",
-        "Safety recommendations": "recommendation",
-        "Report sections": "section",
-        "Report summaries": "summary",
-    }
-
-    mapped_document_type = [
-        document_type_mapping[dt] for dt in document_type if dt in document_type_mapping
-    ]
-
-    return Searching.SearchParams(
-        query=query,
-        search_type=search_type,
-        year_range=year_range,
-        document_type=mapped_document_type,
-        modes=modes,
-        agencies=agencies,
-    )
-
-
-def format_search_results(  # noqa: PLR0913, PLR0917
-    results: pd.DataFrame,
-    plots: dict,
-    info: dict,
-    search_settings: Searching.SearchParams,
-    search_start_time: datetime,
-    username: str,
-):
-    """Format the search results for display and download.
-
-    Returns:
-        Tuple of (formatted results DataFrame, results info dict, message string,
-        download dict, plots dict).
-    """
-    results_to_download = results.copy()
-    # Format the results to be displayed in the dataframe
-    if not results.empty:
-        results["agency_id"] = results.apply(
-            lambda x: f"<a href='{x['url']}' style='color: #1a73e8; text-decoration-line: underline;'>{x['agency_id']}</a>",
-            axis=1,
-        )
-        results = results.drop(columns=["url"])
-        message = f"""Found {info["relevant_results"]} results from database.
-_These are the relevant results (out of {info["total_results"]}) from the search of the database, there is a no guarantee of its completeness._"""
-
-    else:
-        message = "No results found for the given criteria."
-        # Ensure plots are None if no results
-        plots = dict.fromkeys(
-            ["document_type", "mode", "year", "agency", "event_type"],
-        )
-
-    download_dict = {
-        "settings": search_settings,
-        "results": results_to_download,
-        "search_start_time": search_start_time,
-        "username": username,
-    }
-
-    # Prepare results information
-    results_info = {
-        "total_results": info.get("total_results", 0),
-        "relevant_results": info.get("relevant_results", 0),
-        "has_results": results is not None,
-        "plots_generated": plots is not None,
-    }
-
-    # Add trimmed results data for storage (if available)
-    if results is not None:
-        # Prepare results for storage (trimmed version)
-        trimmed_results = results.head(100).drop(columns=["document"], errors="ignore")
-        results_info["sample_results"] = trimmed_results.to_dict(orient="records")
-
-    return results, results_info, message, download_dict, plots
-
-
-def perform_actual_search(
-    settings: Searching.SearchParams,
-    relevance: float,
-    limit: int = 5000,
-):
-    """Execute the actual search against the vector database.
-
-    Returns:
-        Tuple of (results DataFrame, info dict, plots dict).
-    """
-    results, info, plots = searching_instance.knowledge_search(
-        settings,
-        relevance=relevance,
-        limit=limit,
-    )
-
-    return results, info, plots
-
-
-def perform_search(  # noqa: PLR0913, PLR0917
-    username: str,
-    query: str,
-    year_range: list,
-    document_type: list,
-    modes: list,
-    agencies: list,
-    relevance: float,
-):
-    """Execute a complete search workflow: search, format, store, and return results.
-
-    Returns:
-        Tuple of (results DataFrame, download dict, message string, plots...).
+    APP_ENV must be explicitly set to a recognised value. Missing or unknown
+    values, local/test environments on Azure, production without App Service
+    Easy Auth, and production without a stable SESSION_SECRET_KEY all refuse
+    startup. NO_LOGIN and NO_LOGS are only permitted in non-production
+    environments; NO_LOGIN requires DEV_EMAIL.
 
     Raises:
-        gradio.Error: If the search encounters a processing error.
+        RuntimeError: If a production safeguard or development setting rule
+            is violated.
     """
-    search_start_time = datetime.now(tz=timezone.utc)
-    error_info = None
-    try:
-        # Build complete search parameters
-        search_settings = create_complete_search_params(
-            query=query,
-            year_range=year_range,
-            document_type=document_type,
-            modes=modes,
-            agencies=agencies,
-        )
-
-        results, info, plots = perform_actual_search(
-            settings=search_settings,
-            relevance=relevance,
-        )
-
-        results, results_info, message, download_dict, plots = format_search_results(
-            results,
-            plots,
-            info,
-            search_settings,
-            search_start_time,
-            username,
-        )
-
-    except (ValueError, TypeError, KeyError) as e:
-        error_info = {
-            "error": str(e),
-            "error_trace": traceback.format_exc(),
-            "occurred_at": datetime.now(tz=timezone.utc).isoformat(),
-        }
-
-    if os.getenv("NO_LOGS", "false").lower() == "true":
-        print(
-            "[orange]⚠ NO_LOGS is set to true, skipping storing search log[/orange]",
-        )
-    else:
-        search_id = str(uuid.uuid4())
-        try:
-            knowledge_search_store.store_search_log(
-                username=username,
-                search_id=search_id,
-                search_settings=search_settings,
-                relevance=relevance,
-                results_info=results_info,
-                results=results,
-                plots=plots,
-                download_dict=download_dict,
-                message=message,
-                error_info=error_info,
-            )
-            print(f"✓ Stored search log with ID: {search_id}")
-        except Exception as e:  # noqa: BLE001
-            print(f"✗ Failed to store search log: {e}")
-
-    if error_info is not None:
-        msg = f"An error has occurred during your search, please refresh page and try again.\nError: \n{error_info}"
-        raise gr.Error(
-            title="Error while conducting search",
-            message=msg,
-            duration=5,
-        )
-
-    # Return plots along with results and message
-    return (
-        results,
-        download_dict,
-        message,
-        plots.get("document_type"),
-        plots.get("mode"),
-        plots.get("year"),
-        plots.get("agency"),
-        plots.get("event_type"),
+    environment = validate_environment()
+    production = is_production()
+    _log.info(
+        "Runtime environment: %s (production safeguards: %s)",
+        environment,
+        "enabled" if production else "disabled",
     )
 
+    if production:
+        if not os.getenv("SESSION_SECRET_KEY"):
+            msg = (
+                "SESSION_SECRET_KEY must be set in deployed environments. "
+                f"Refusing to start in the {environment} environment without it."
+            )
+            raise RuntimeError(msg)
+        if not easy_auth_enabled():
+            msg = (
+                "App Service Easy Auth must be enabled in deployed environments "
+                "(WEBSITE_AUTH_ENABLED=true). "
+                f"Refusing to start in the {environment} environment without it."
+            )
+            raise RuntimeError(msg)
 
-def update_download_button(download_dict: dict):
-    """Create a temporary file with search results and update the download button.
-
-    Returns:
-        gr.DownloadButton with the file path, or hidden if no results.
-    """
-    if download_dict["results"] is None or download_dict["results"].empty:
-        return gr.DownloadButton(visible=False)
-    save_name = f"{download_dict['settings'].query[: min(20, len(download_dict['settings'].query))]}_{download_dict['search_start_time'].strftime('%Y-%m-%d_%H-%M-%S')}.xlsx"
-    temp_dir = Path(tempfile.mkdtemp())
-    file_path = temp_dir / save_name
-
-    summary_data = [
-        [
-            "This spreadsheet contains the results of a search conducted using the TAIC knowledge search tool.",
-            "",
-        ],
-        [
-            f"The search was conducted on {download_dict['search_start_time'].strftime('%Y-%m-%d %H:%M:%S')} by {download_dict['username']}. The settings used for the search can be found below and the full results can be found in the 'Results' sheet.",
-            "",
-        ],
+    enabled = [
+        name
+        for name in ("NO_LOGIN", "NO_LOGS")
+        if os.getenv(name, "false").strip().lower() == "true"
     ]
-    for key, value in download_dict["settings"]._asdict().items():
-        summary_data.append([f"{key}:", str(value)])
-    summary_df = pd.DataFrame(summary_data, columns=["Setting", "Value"])
+    if production and enabled:
+        msg = (
+            f"{', '.join(enabled)} can only be enabled when APP_ENV is "
+            "non-production (local/test/testing/ci). "
+            "Refusing to start with development features enabled."
+        )
+        raise RuntimeError(msg)
 
-    with pd.ExcelWriter(file_path, engine="xlsxwriter") as writer:
-        summary_df.to_excel(writer, index=False, header=False, sheet_name="Summary")
-        download_dict["results"].to_excel(writer, index=False, sheet_name="Results")
+    if os.getenv("NO_LOGIN", "false").strip().lower() == "true":
+        try:
+            dev_email()
+        except UserIdentityError as exc:
+            raise RuntimeError(str(exc)) from exc
 
-    return gr.DownloadButton(
-        label="Download results (spreadsheet)",
-        value=file_path,
-        visible=True,
+    if enabled:
+        _log.warning(
+            "%s enabled in the %s environment. Never use NO_LOGIN or NO_LOGS "
+            "in production.",
+            ", ".join(enabled),
+            environment,
+        )
+
+
+def build_docs_if_missing() -> None:
+    """Build the documentation site when it has not been generated yet."""
+    if (DOCS_SITE / "index.html").is_file():
+        return
+    _log.info("Building documentation site")
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "zensical", "build"],
+            cwd=PROJECT_ROOT,
+            check=False,
+            timeout=120,
+        )
+    except Exception:  # noqa: BLE001
+        _log.exception("Failed to build the documentation site")
+
+
+def _initialize_services() -> AppServices:  # noqa: PLR0914
+    """Connect to Azure Storage and the vector database, then build services.
+
+    Returns:
+        AppServices: Initialized long-lived services.
+    """
+    # Azure Storage is Microsoft Entra / managed-identity only.
+    storage.warn_if_shared_key_configured()
+    _log.info("Initializing Azure Storage connection (managed identity)")
+    client = TableServiceClient(
+        endpoint=storage.get_table_endpoint(),
+        credential=storage.get_storage_credential(),
+    )
+    blob_target = storage.build_blob_service_client()
+
+    required_names = {
+        "KNOWLEDGE_SEARCH_LOGS_TABLE_NAME": os.getenv(
+            "KNOWLEDGE_SEARCH_LOGS_TABLE_NAME",
+        ),
+        "CONVERSATION_METADATA_TABLE_NAME": os.getenv(
+            "CONVERSATION_METADATA_TABLE_NAME",
+        ),
+        "CONVERSATION_CONTAINER_NAME": os.getenv("CONVERSATION_CONTAINER_NAME"),
+    }
+    missing_vars = [name for name, value in required_names.items() if not value]
+    if missing_vars:
+        msg = f"Missing environment variables: {', '.join(missing_vars)}"
+        raise ValueError(msg)
+
+    knowledgesearchlogs_table_name = required_names["KNOWLEDGE_SEARCH_LOGS_TABLE_NAME"]
+    conversation_metadata_table_name = required_names[
+        "CONVERSATION_METADATA_TABLE_NAME"
+    ]
+    conversation_container_name = required_names["CONVERSATION_CONTAINER_NAME"]
+    knowledge_search_container_name = os.getenv(
+        "KNOWLEDGE_SEARCH_CONTAINER_NAME",
+        "knowledgesearchlogs",
+    )
+
+    # Table creation, container setup, and opening the vector database are
+    # independent. Run them in parallel so startup latency is bounded by the
+    # slowest dependency rather than their sum.
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="startup") as executor:
+        knowledgesearchlogs_future = executor.submit(
+            _startup_retry,
+            "create knowledge-search table",
+            lambda: client.create_table_if_not_exists(
+                table_name=knowledgesearchlogs_table_name,
+            ),
+        )
+        chatlogs_future = executor.submit(
+            _startup_retry,
+            "create conversation metadata table",
+            lambda: client.create_table_if_not_exists(
+                table_name=conversation_metadata_table_name,
+            ),
+        )
+        conversation_blob_store_future = executor.submit(
+            _startup_retry,
+            "initialize conversation blob storage",
+            lambda: storage.ConversationBlobStore(
+                blob_target,
+                conversation_container_name,
+            ),
+        )
+        knowledge_search_blob_store_future = executor.submit(
+            _startup_retry,
+            "initialize knowledge-search blob storage",
+            lambda: storage.KnowledgeSearchBlobStore(
+                blob_target,
+                knowledge_search_container_name,
+            ),
+        )
+        searching_future = executor.submit(
+            _startup_retry,
+            "open vector database",
+            lambda: searching.Searcher(
+                db_uri=os.getenv("VECTORDB_PATH"),
+                table_name=os.getenv("VECTORDB_TABLE_NAME"),
+            ),
+        )
+
+        knowledgesearchlogs = knowledgesearchlogs_future.result()
+        chatlogs = chatlogs_future.result()
+        conversation_blob_store = conversation_blob_store_future.result()
+        knowledge_search_blob_store = knowledge_search_blob_store_future.result()
+        searching_instance = searching_future.result()
+
+    conversation_store = storage.ConversationMetadataStore(
+        chatlogs,
+        conversation_blob_store,
+    )
+    knowledge_search_store = storage.KnowledgeSearchMetadataStore(
+        knowledgesearchlogs,
+        knowledge_search_blob_store,
+    )
+    _log.info("All storage systems initialized")
+
+    assistant_instance = assistant.Assistant(
+        openai_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
+        model=os.getenv("OPENAI_MODEL"),
+        searcher=searching_instance,
+    )
+    return AppServices(
+        searching=searching_instance,
+        assistant=assistant_instance,
+        conversation_store=conversation_store,
+        knowledge_search_store=knowledge_search_store,
     )
 
 
-# =====================================================================
-#
-# Gradio UI
-#
-# =====================================================================
-
-
-def get_welcome_message(request: gr.Request):
-    """Get welcome message with user name and version info.
-
-    Returns:
-        Tuple of (username string, version info markdown string).
-    """
-    return (
-        request.username,
-        f"**Data:** {searching_instance.last_updated} • **App:** {Version.CURRENT_VERSION} • **DB:** {searching_instance.db_version}",
+def _serve_spa() -> Response:
+    """Return the SPA shell or a build-instruction page."""
+    if SPA_INDEX.is_file():
+        return FileResponse(SPA_INDEX, headers=_SECURITY_HEADERS)
+    return HTMLResponse(
+        "The frontend has not been built. Run `npm install && npm run build` in frontend/.",
+        status_code=503,
+        headers={
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
-def get_user_name(request: gr.Request):
-    """Get the current user's name from the request.
+def _register_probe_routes(app: FastAPI) -> None:
+    """Register liveness and readiness probes.
 
-    Returns:
-        str: Username.
+    Args:
+        app: FastAPI application.
     """
-    return request.username
+
+    @app.get("/healthz", include_in_schema=False)
+    def healthz() -> dict[str, str]:
+        """Return liveness for container and platform probes."""
+        return {"status": "ok"}
+
+    @app.get("/readyz", include_in_schema=False)
+    def readyz(request: Request) -> dict[str, str]:
+        """Return readiness once services are initialized."""
+        if getattr(request.app.state, "services", None) is None:
+            raise HTTPException(status_code=503, detail="Not ready")
+        return {"status": "ready"}
 
 
-TAIC_theme = gr.themes.Default(
-    primary_hue=gr.themes.utils.colors.Color(
-        name="primary_hue",
-        c50="#2e679c",
-        **{f"c{n}": "#2e679c" for n in range(100, 901, 100)},
-        c950="#2e679c",
-    ),
-    secondary_hue=gr.themes.utils.colors.Color(
-        name="secondary_hue",
-        c50="#e6dca1",
-        **{f"c{n}": "#e6dca1" for n in range(100, 901, 100)},
-        c950="#e6dca1",
-    ),
-    neutral_hue="gray",
-)
+def _mount_spa_routes(app: FastAPI) -> None:  # noqa: C901
+    """Mount SPA assets and client routes. Must be called after all APIs.
 
-
-def get_footer():
-    """Read and return the footer HTML content.
-
-    Returns:
-        gr.HTML component with footer content.
+    Args:
+        app: FastAPI application.
     """
-    with (static_path / "footer.html").open(
-        "r",
-        encoding="utf-8",
-    ) as f:
-        footer_html = f.read()
-    return gr.HTML(footer_html)
+    if (FRONTEND_DIST / "assets").is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=FRONTEND_DIST / "assets"),
+            name="spa-assets",
+        )
+
+    @app.get("/tools", include_in_schema=False)
+    @app.get("/tools/{path:path}", include_in_schema=False)
+    def tools_legacy(path: str = ""):  # noqa: ARG001
+        """Redirect the old Gradio tools URL to the SPA assistant."""
+        return RedirectResponse(url="/chat", status_code=HTTP_302_FOUND)
+
+    @app.get("/admin", include_in_schema=False, response_model=None)
+    @app.get("/admin/{path:path}", include_in_schema=False, response_model=None)
+    def admin_spa(request: Request, path: str = ""):  # noqa: ARG001
+        """Serve the SPA shell to allowlisted admins only."""
+        if current_admin(request) is None:
+            if request_user(request):
+                return RedirectResponse(url="/chat")
+            login_url = (
+                "/.auth/login/aad?post_login_redirect_uri="
+                f"{quote(request.url.path, safe='')}"
+            )
+            return RedirectResponse(url=login_url)
+        return _serve_spa()
+
+    @app.get("/.auth/{path:path}", include_in_schema=False)
+    def easy_auth_unavailable(path: str) -> Response:  # noqa: ARG001
+        """Return 404 when App Service Easy Auth is not active locally."""
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "App Service Easy Auth is not active. For local development, "
+                "set APP_ENV=local and NO_LOGIN=true in .env."
+            ),
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_catch_all(full_path: str):
+        """Serve the SPA for all non-API client routes."""
+        if full_path.startswith(("api/", "documentation/", "assets/", ".auth/")):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        try:
+            candidate.relative_to(FRONTEND_DIST.resolve())
+        except ValueError:
+            return _serve_spa()
+        if full_path and candidate.is_file():
+            return FileResponse(candidate)
+        return _serve_spa()
 
 
-with gr.Blocks(  # noqa: PLR1702
-    title="TAIC smart tools",
-    theme=TAIC_theme,
-    fill_height=True,
-    fill_width=True,
-    head='<link rel="icon" href="/static/favicon.png" type="image/png">',
-    css_paths=["static/styles.css"],
-) as smart_tools:
-    username = gr.State()
-    smart_tools.load(get_user_name, inputs=None, outputs=username)
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Initialize services and mount routes before the app serves traffic.
 
-    with gr.Row():
-        gr.Markdown("# TAIC smart tools")
-        data_update = gr.Markdown("Data last updated: ")
-        gr.Markdown("Logged in as:")
-        username_display = gr.Markdown()
-        logout_button = gr.Button("Logout", link="/logout")
+    Args:
+        app: FastAPI application.
 
-    smart_tools.load(
-        get_welcome_message,
-        inputs=None,
-        outputs=[username_display, data_update],
+    Yields:
+        None: Control while the application is serving.
+    """
+    build_docs_if_missing()
+    DOCS_SITE.mkdir(exist_ok=True)
+    app.mount(
+        "/documentation",
+        StaticFiles(directory=DOCS_SITE, html=True),
+        name="documentation",
     )
 
-    with gr.Tabs():
-        with gr.TabItem("Assistant") as assistant_tab:
-            user_conversations = gr.State([])
-            new_input = gr.State(None)
-            current_conversation = gr.State(None)
-            current_conversation_id = gr.State(None)
-            current_conversation_title = gr.State(None)
+    services = await asyncio.to_thread(_initialize_services)
+    app.state.services = services
 
-            chatbot_interface = gr.Chatbot(
-                type="messages",
-                height="90%",
-                min_height=400,
-                show_label=False,
-                show_copy_button=True,
-                watermark="This paragraph was generated by AI, please check thoroughly before using.",
-                editable="user",
-                avatar_images=(
-                    None,
-                    "https://www.taic.org.nz/themes/custom/taic/favicon/android-icon-192x192.png",
-                ),
-                render=False,
-                examples=[
-                    {
-                        "text": "Can you please provide a summary of recent safety issues identified by TAIC in the last 2 years?",
-                    },
-                    {
-                        "text": "What are the common threads that run through aviation safety incidents investigated by TAIC over the last decade? Is this different from what is seen in ATSB aviation incident reports?",
-                    },
-                    {
-                        "text": "How many times has the 'International Maritime Organization' been mentioned in TAIC's investigation reports?",
-                    },
-                ],
-                placeholder="#### Welcome to the TAIC smart assistant\nI have access to TAIC's, ATSB's and TSB's investigations reports, safety issues and recommendations from 2000 to present day. Ask me anything in the box below, or try out one of the example questions!\n\n*Please note that while I strive to provide accurate and helpful information, I may occasionally generate incorrect or nonsensical responses. Always verify critical information from authoritative sources.*\n\n##### Example queries (click one to try out)",
-            )
-
-            input_text = gr.Textbox(
-                placeholder="Please enter your query here...",
-                show_label=False,
-                submit_btn="Send",
-                render=False,
-                lines=3,
-            )
-            new_conversation_button = gr.Button(
-                "New conversation",
-                visible="hidden",
-                render=False,
-            )
-
-            smart_tools.load(
-                fn=get_user_conversations_metadata,
-                inputs=None,
-                outputs=user_conversations,
-            )
-
-            assistant_process = new_input.change(
-                assistant_instance.process_input,
-                inputs=[current_conversation],
-                outputs=[current_conversation, chatbot_interface],
-                trigger_mode="once",
-            )
-            ui_update = (
-                assistant_process.then(
-                    create_or_update_conversation,
-                    inputs=[
-                        current_conversation_id,
-                        current_conversation_title,
-                        current_conversation,
-                    ],
-                    outputs=current_conversation_title,
-                )
-                .then(
-                    get_user_conversations_metadata,
-                    inputs=None,
-                    outputs=user_conversations,
-                )
-                .then(
-                    lambda: gr.Textbox(interactive=True),
-                    None,
-                    input_text,
-                )
-                .then(
-                    lambda: gr.Button(visible=True),
-                    None,
-                    new_conversation_button,
-                )
-            )
-            with gr.Row():
-                with gr.Column(scale=1):
-                    gr.Markdown("## Previous conversations")
-
-                    to_delete = gr.JSON(None, visible="hidden")
-                    to_delete.change(
-                        fn=delete_conversation,
-                        inputs=[
-                            current_conversation,
-                            chatbot_interface,
-                            current_conversation_id,
-                            current_conversation_title,
-                            to_delete,
-                        ],
-                        outputs=[
-                            current_conversation,
-                            chatbot_interface,
-                            current_conversation_id,
-                            current_conversation_title,
-                            new_conversation_button,
-                        ],
-                    ).then(
-                        get_user_conversations_metadata,
-                        inputs=None,
-                        outputs=user_conversations,
-                    )
-
-                    @gr.render(inputs=[user_conversations])
-                    def render_conversations(conversations):
-                        """Render the list of previous conversations."""
-                        for conversation in conversations:
-                            with gr.Group(), gr.Row():
-                                gr.Markdown(
-                                    f"### {conversation['conversation_title']}",
-                                    container=False,
-                                )
-                                with gr.Column(min_width=40):
-
-                                    def create_load_function(conv_id):
-                                        def load_func(request: gr.Request):
-                                            return load_conversation(request, conv_id)
-
-                                        return load_func
-
-                                    gr.Button("load conversation", size="sm").click(
-                                        fn=create_load_function(conversation["id"]),
-                                        inputs=None,
-                                        outputs=[
-                                            current_conversation,
-                                            chatbot_interface,
-                                            current_conversation_id,
-                                            current_conversation_title,
-                                            new_conversation_button,
-                                        ],
-                                    )
-                                    js = f"""
-                                    () => {{
-                                        return confirm(`Are you sure you want to delete\n\n{conversation["conversation_title"]}\n\nThis action cannot be undone.`)
-                                            ? '{conversation["id"]}'
-                                            : null;
-                                    }}
-                                    """
-                                    gr.Button(
-                                        "delete conversation",
-                                        size="sm",
-                                    ).click(
-                                        None,
-                                        None,
-                                        to_delete,
-                                        js=js,
-                                    )
-
-                with gr.Column(scale=3):
-                    with gr.Row():
-                        conversation_title = gr.Markdown(None)
-                    with gr.Row():
-                        conversation_id = gr.Markdown(None)
-                        new_conversation_button.render()
-
-                    chatbot_interface.render()
-
-                    # Update the conversation title and id displays when the current conversation state changes
-                    current_conversation_title.change(
-                        lambda title: f"## {title}" if title else None,
-                        inputs=current_conversation_title,
-                        outputs=conversation_title,
-                    ).then(
-                        lambda cid: f"ID: `{cid}`" if cid else None,
-                        current_conversation_id,
-                        conversation_id,
-                    )
-
-                    input_text.render()
-
-            # Handling the clearning of the conversation
-            clear_trigger = gr.State(None)
-            clear_trigger.change(
-                lambda: (
-                    None,
-                    [],
-                    Assistant.CompleteHistory([]),
-                    None,
-                    None,
-                ),
-                None,
-                [
-                    conversation_id,
-                    chatbot_interface,
-                    current_conversation,
-                    current_conversation_id,
-                    current_conversation_title,
-                ],
-            ).then(
-                get_user_conversations_metadata,
-                inputs=None,
-                outputs=user_conversations,
-            ).then(
-                lambda: gr.Button(visible=False),
-                None,
-                new_conversation_button,
-            )
-
-            chatbot_interface.clear(
-                uuid.uuid4,
-                None,
-                clear_trigger,
-                js=True,
-            )
-
-            new_conversation_button.click(
-                uuid.uuid4,
-                None,
-                clear_trigger,
-                js=True,
-            )
-
-            # Handle undo action
-            chatbot_interface.undo(
-                fn=handle_undo,
-                inputs=current_conversation,
-                outputs=[current_conversation, chatbot_interface, input_text],
-            )
-
-            # Handle examples, edit and submit actions
-
-            chatbot_interface.edit(
-                fn=handle_edit,
-                inputs=current_conversation,
-                outputs=[
-                    current_conversation,
-                    chatbot_interface,
-                    input_text,
-                    new_input,
-                ],
-            )
-
-            input_text.submit(
-                fn=handle_submit,
-                inputs=[input_text, current_conversation, current_conversation_id],
-                outputs=[
-                    input_text,
-                    new_input,
-                    current_conversation,
-                    chatbot_interface,
-                    current_conversation_id,
-                ],
-            )
-
-            chatbot_interface.example_select(
-                fn=handle_example_select,
-                inputs=[current_conversation],
-                outputs=[
-                    input_text,
-                    new_input,
-                    current_conversation,
-                    chatbot_interface,
-                    current_conversation_id,
-                ],
-            )
-
-        with gr.TabItem("Knowledge Search"):
-            search_results_to_download = gr.State(None)
-            user_search_history = gr.State([])
-            smart_tools.load(
-                get_user_search_history,
-                inputs=None,
-                outputs=user_search_history,
-            )
-
-            with gr.Row():
-                search_id_to_delete = gr.JSON(None, visible="hidden")
-                search_results = gr.Dataframe(
-                    max_chars=1500,
-                    max_height=10000,
-                    pinned_columns=1,
-                    wrap=True,
-                    type="pandas",
-                    datatype=[
-                        "number",
-                        "str",
-                        "str",
-                        "str",
-                        "number",
-                        "str",
-                        "str",
-                        "str",
-                        "html",
-                        "str",
-                    ],
-                    show_fullscreen_button=True,
-                    show_search="search",
-                    render=False,
-                )
-                with gr.Column(scale=1):
-                    gr.Markdown("## Previous searches")
-
-                    search_id_to_delete.change(
-                        delete_search,
-                        inputs=search_id_to_delete,
-                        outputs=None,
-                    ).then(
-                        get_user_search_history,
-                        inputs=None,
-                        outputs=user_search_history,
-                    )
-
-                    @gr.render(inputs=[user_search_history])
-                    def render_search_history(search_history):
-                        """Render the list of previous searches."""
-                        for search in search_history:
-                            with gr.Group(), gr.Row():
-                                query_text = search.get("query", "No query")
-                                max_query_display_length = 30
-                                if len(query_text) > max_query_display_length:
-                                    query_text = (
-                                        query_text[:max_query_display_length] + "..."
-                                    )
-                                timestamp = search.get("search_timestamp", "Unknown")
-                                results_count = search.get("relevant_results", 0)
-
-                                gr.Markdown(
-                                    f"**{query_text}**  \n*{timestamp}* ({results_count} results)",
-                                    container=False,
-                                )
-
-                                with gr.Column(min_width=40):
-
-                                    def create_load_search_function(search_id):
-                                        def load_func(request: gr.Request):
-                                            return load_previous_search(
-                                                request,
-                                                search_id,
-                                            )
-
-                                        return load_func
-
-                                    gr.Button("load", size="sm").click(
-                                        fn=create_load_search_function(
-                                            search["search_id"],
-                                        ),
-                                        inputs=None,
-                                        outputs=[
-                                            query,
-                                            year_range,
-                                            document_type,
-                                            modes,
-                                            agencies,
-                                            relevance,
-                                            *search_outputs,
-                                        ],
-                                    )
-
-                                    js = f"""
-                                    () => {{
-                                        return confirm(`Are you sure you want to delete\n\n{query_text}\n\nThis action cannot be undone.`)
-                                            ? '{search["search_id"]}'
-                                            : null;
-                                    }}
-                                    """
-                                    gr.Button(
-                                        "delete",
-                                        size="sm",
-                                    ).click(
-                                        None,
-                                        None,
-                                        search_id_to_delete,
-                                        js=js,
-                                    )
-
-                with gr.Column(scale=2):
-                    query = gr.Textbox(
-                        label="Search Query",
-                        submit_btn="Search",
-                        placeholder="Enter your search query here...",
-                    )
-                    with gr.Row():
-                        with gr.Column():
-                            search_summary = gr.Markdown()
-                        with gr.Column():
-                            download_button = gr.DownloadButton(
-                                "Download results",
-                                visible=False,
-                            )
-                with (
-                    gr.Column(scale=1),
-                    gr.Accordion("Advanced Search Options", open=True),
-                ):
-                    current_year = datetime.now(tz=timezone.utc).year
-                    year_range = RangeSlider(
-                        label="Year Range",
-                        minimum=2000,
-                        maximum=current_year,
-                        step=1,
-                        value=[2007, current_year],
-                    )
-                    document_type = gr.CheckboxGroup(
-                        label="Document Type",
-                        choices=[
-                            "Safety issues",
-                            "Safety recommendations",
-                            "Report sections",
-                            "Report summaries",
-                        ],
-                        value=["Safety issues", "Safety recommendations"],
-                    )
-                    modes = gr.CheckboxGroup(
-                        label="Modes of Transport",
-                        choices=["Aviation", "Rail", "Maritime"],
-                        value=["Aviation", "Rail", "Maritime"],
-                        type="index",
-                    )
-                    agencies = gr.CheckboxGroup(
-                        label="Agencies",
-                        choices=["TAIC", "ATSB", "TSB"],
-                        value=["TAIC"],
-                    )
-                    gr.Markdown(
-                        "*Note: Relevance threshold is highly sensitive and should be tuned if too many or too few results are being returned. Increase relevance to reduce the number of results*",
-                    )
-                    relevance = gr.Slider(
-                        label="Relevance",
-                        minimum=0,
-                        maximum=1,
-                        step=0.01,
-                        value=0.2,
-                    )
-
-            with gr.Accordion(label="Result graphs", open=False), gr.Row():
-                doc_type_plot = gr.Plot()
-                mode_plot = gr.Plot()
-                agency_plot = gr.Plot()
-                year_hist = gr.Plot()
-                event_type_plot = gr.Plot()
-
-            with gr.Row():
-                search_results.render()
-
-            search_outputs = [
-                search_results,
-                search_results_to_download,
-                search_summary,
-                doc_type_plot,
-                mode_plot,
-                year_hist,
-                agency_plot,
-                event_type_plot,
-            ]
-
-            search_results.change(
-                update_download_button,
-                search_results_to_download,
-                download_button,
-            ).then(
-                get_user_search_history,
-                inputs=None,
-                outputs=user_search_history,
-            )
-
-            query.submit(
-                perform_search,
-                inputs=[
-                    username,
-                    query,
-                    year_range,
-                    document_type,
-                    modes,
-                    agencies,
-                    relevance,
-                ],
-                outputs=search_outputs,
-            )
-
-        with gr.TabItem("Documentation"):
-            # read the contents of the user-documentation.md file
-            with (static_path / "user-documentation.html").open("r") as doc_file:
-                documentation_content = doc_file.read()
-            gr.HTML(documentation_content)
-
-    footer = get_footer()
-
-app = gr.mount_gradio_app(
-    app,
-    smart_tools,
-    path="/tools",
-    auth_dependency=lambda request: get_user(request),  # noqa: PLW0108, RUF100
-    show_api=False,
-)
+    mount_web_api(
+        app,
+        assistant=services.assistant,
+        searching=services.searching,
+        conversation_store=services.conversation_store,
+        knowledge_search_store=services.knowledge_search_store,
+    )
+    admin_api.mount_admin_api(
+        app,
+        conversation_store=services.conversation_store,
+        knowledge_search_store=services.knowledge_search_store,
+    )
+    _mount_spa_routes(app)
+    _log.info("Application startup complete")
+    try:
+        yield
+    finally:
+        app.state.services = None
 
 
-# Add head parameter to login_page Blocks
-with gr.Blocks(
-    title="TAIC smart tools login",
-    theme=TAIC_theme,
-    fill_height=True,
-    head='<link rel="icon" href="/static/favicon.png" type="image/png">',
-    css_paths=["static/styles.css"],
-) as login_page:
-    with gr.Column(elem_classes="complete-center"):
-        gr.Markdown("# TAIC smart tools")
-        gr.Markdown(f"**App version:** {Version.CURRENT_VERSION}")
-        gr.Markdown("Please login to continue:")
-        gr.Button("Login", link="/login")
-        gr.Button("📚 Documentation", link="/documentation", variant="primary")
+def create_app() -> FastAPI:
+    """Build the FastAPI application without performing network I/O.
 
-    footer = get_footer()
+    Returns:
+        FastAPI: Configured application. Services are initialized when the
+        lifespan starts.
+    """
+    validate_runtime_config()
+    setup_observability()
+
+    app = FastAPI(lifespan=lifespan)
+    # Same-origin only. This also stops permissive CORS middleware from
+    # reflecting arbitrary origins with credentials.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[],
+        allow_credentials=True,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
+    app.add_middleware(NoStoreApiMiddleware)
+
+    session_secret_key = os.getenv("SESSION_SECRET_KEY")
+    if not session_secret_key:
+        session_secret_key = os.urandom(24).hex()
+        _log.warning(
+            "SESSION_SECRET_KEY is not set; using a random key for this "
+            "non-production run. CSRF sessions will reset when the app restarts.",
+        )
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=session_secret_key,
+        max_age=SESSION_MAX_AGE_SECONDS,
+        same_site="lax",
+        https_only=is_production(),
+    )
+
+    _register_probe_routes(app)
+    return app
 
 
-app = gr.mount_gradio_app(app, login_page, path="/login-page", show_api=False)
+app = create_app()
+
 
 if __name__ == "__main__":
     uvicorn.run(app)
