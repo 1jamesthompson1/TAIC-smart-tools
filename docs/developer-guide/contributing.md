@@ -5,10 +5,23 @@ See [Getting Started](getting-started.md) for setup instructions.
 ## Workflow
 
 1. Create feature branch: `git checkout -b feature/your-name`
-2. Make changes, add tests, update docs
+2. Make changes, add tests, update docs, and commit with conventional messages (`feat:`, `fix:`, `docs:`, etc.)
 3. Test: `uv run pytest && uv run pre-commit run --all-files`
-4. Create PR with prefix: `major:`, `minor:`, or `patch:`
+4. Create PR with a conventional title matching the change type
 5. Squash-and-merge after review
+
+## Releasing
+
+Releases are **not** bumped on PRs. When `main` is ready, manually run:
+
+1. GitHub **Actions → Release → Run workflow** on `main`.
+2. `python-semantic-release` calculates the next version from conventional
+   commits since the last tag, updates `pyproject.toml`, `uv.lock`, and
+   `CHANGELOG.md`, commits `chore(release): <version>`, pushes tag
+   `v<version>`, and creates the GitHub Release.
+
+Use `feat:` for a minor bump, `fix:` for a patch bump, and `!:` or a
+`BREAKING CHANGE:` footer for a major bump.
 
 ## Documentation
 
@@ -76,16 +89,18 @@ graph LR
 
 ## Continuous Integration (CI) Pipeline
 
-**Version management:** Semantic versioning via PR prefix  
-- `major:` → Breaking changes  
-- `minor:` → New features  
-- `patch:` → Bug fixes  
+**Version management:** Semantic versioning via conventional commits  
+- `feat:` → New features (minor bump)
+- `fix:` → Bug fixes (patch bump)
+- `!:` or `BREAKING CHANGE:` → Breaking changes (major bump)
+- Versions are not bumped on PRs. Releases are created manually with the **Release** GitHub Actions workflow.
 
 **CI (GitHub Actions):**  
 - Runs on all PRs and pushes to `main`  
+- PR titles are checked for conventional commit format
 - Linting: Ruff checks code style  
 - Testing: pytest with mocks and real services  
-- Auto-versioning: Updates version on merge to main  
+- Releases: manually trigger **Actions → Release → Run workflow** on `main`; `python-semantic-release` updates `pyproject.toml`, `uv.lock`, and `CHANGELOG.md`, commits the release, tags it, and creates the GitHub Release  
 
 **Required GitHub secrets:**  
 All test configuration is stored as repository secrets and injected into the
@@ -112,7 +127,7 @@ az pipelines run --name "deploy" --parameters branch="$(git branch --show-curren
 
 **What version is shown on the login page and home page:**
 
-- **Staging and production:** the version number from `pyproject.toml` (e.g. `0.8.1`). This is bumped automatically when a PR is merged to `main` (see version management above), so you never need to bump it manually to test.
+- **Staging and production:** the version number from `pyproject.toml` (e.g. `0.8.1`). This is updated when a release is manually run via **Actions → Release**; PRs do not change the version.
 - **dev / beta:** the branch name and commit hash only (e.g. `clean-up-vector-db-download-path-9f3ab12c`), so each test deployment is uniquely identifiable without consuming a version number.
 
 The branch/commit label comes from the `GIT_BRANCH` and `GIT_COMMIT` app settings, which the deploy pipeline sets as **slot-specific settings** — they stay with the slot and never move to production during a slot swap.

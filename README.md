@@ -4,7 +4,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Continuous Integration](https://github.com/1jamesthompson1/TAIC-smart-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/1jamesthompson1/TAIC-smart-tools/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/Version-0.8.3-blue)
+[![version](https://img.shields.io/github/v/tag/1jamesthompson1/TAIC-smart-tools?sort=semver&label=version)](https://github.com/1jamesthompson1/TAIC-smart-tools/tags)
 
 ## Preview
 
@@ -124,20 +124,30 @@ The current project is setup asssuming few contributer each with full access. Th
 Internally at TAIC we are working with Azure DevOps. From there you can create a branch directly from a work item. This automates the first step.
 
 1. Create a feature branch from `main`
-2. Make your changes with appropriate commit messages
-3. Create a pull request with a prefix of the type of change (`major:`, `minor:`, `patch:`)
+2. Make your changes with conventional commit messages (`feat:`, `fix:`, `docs:`, `refactor:`, etc.)
+3. Create a pull request with a conventional title matching the change type
 4. When merging, use squash-and-merge to keep a clean history
 
-#### Version Management
+#### Versioning and Releases
 
-This project uses semantic versioning (MAJOR.MINOR.PATCH):
+This project uses semantic versioning (MAJOR.MINOR.PATCH) driven by
+[Python Semantic Release](https://python-semantic-release.readthedocs.io/).
+Versions are **not** bumped automatically on pull requests. Instead, releases
+are cut manually from `main`:
 
-**PR auto versioning**
-PR titles should include one of the following keywords to indicate the type of version bump required:
+1. Merge the approved changes to `main`.
+2. In GitHub, go to **Actions → Release → Run workflow** on `main`.
+3. `python-semantic-release` determines the next version from conventional
+   commits since the previous tag, updates `pyproject.toml`, `uv.lock`, and
+   `CHANGELOG.md`, commits `chore(release): <version>`, pushes the matching
+   `v<version>` tag, and creates the GitHub Release.
 
-- `major:` → Major version bump
-- `minor:` → Minor version bump  
-- `patch:` → Patch version bump
+Bump rules:
+
+- `feat:` → minor version bump
+- `fix:` → patch version bump
+- `!:` or a `BREAKING CHANGE:` footer → major version bump
+- `docs:`, `chore:`, `ci:`, etc. do not trigger a release unless marked breaking
 
 ### CI/CD Configuration
 

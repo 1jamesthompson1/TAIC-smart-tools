@@ -181,11 +181,11 @@ git checkout -b feature/your-feature-name
 ### Creating a Pull Request
 
 1. Push your branch to GitHub
-2. Create a pull request with prefix:
-   - `major:` for breaking changes
-   - `minor:` for new features
-   - `patch:` for bug fixes
+2. Create a pull request with a conventional commit title (`feat:`, `fix:`, `docs:`, etc.; use `!:` or a `BREAKING CHANGE:` footer for breaking changes)
 3. Use squash-and-merge when merging
+
+Releases are created manually from `main` through the **Release** GitHub Actions
+workflow. See [Contributing](contributing.md) for the release steps.
 
 ## Project Structure
 
