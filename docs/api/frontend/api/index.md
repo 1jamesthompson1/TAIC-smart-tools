@@ -170,6 +170,20 @@ Build the raw-JSON download URL for a conversation.
 
 ***
 
+### redirectToLogin()
+
+```ts
+function redirectToLogin(): void;
+```
+
+Redirect the browser to App Service Easy Auth sign-in.
+
+#### Returns
+
+`void`
+
+***
+
 ### setCsrfToken()
 
 ```ts

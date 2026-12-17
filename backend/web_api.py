@@ -21,12 +21,13 @@ from agent_framework.ag_ui import (
     AgentFrameworkAgent,
     add_agent_framework_fastapi_endpoint,
 )
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from starlette.datastructures import MutableHeaders
 
 from backend import searching as searching_module
 from backend import version
 from backend.admin import service as admin_service
+from backend.admin.auth import CurrentUser, require_user
 from backend.agui_store import (
     AzureAGUIThreadSnapshotStore,
     InMemoryAGUIThreadSnapshotStore,
@@ -179,27 +180,6 @@ def _as_str_list(
     return value
 
 
-def _require_user(request: Request) -> str:
-    """Return the authenticated user identity.
-
-    Args:
-        request: Current request.
-
-    Returns:
-        str: Conversation owner email.
-
-    Raises:
-        HTTPException: 401 if not authenticated.
-    """
-    user = admin_service.session_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    try:
-        return admin_service.user_identity(user)
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail="Not authenticated") from exc
-
-
 def mount_web_api(  # noqa: C901, PLR0915
     app,
     *,
@@ -223,7 +203,11 @@ def mount_web_api(  # noqa: C901, PLR0915
     Returns:
         The FastAPI application.
     """
-    router = APIRouter(prefix="/api", include_in_schema=False)
+    router = APIRouter(
+        prefix="/api",
+        include_in_schema=False,
+        dependencies=[Depends(require_user)],
+    )
 
     def _load_detailed_search(username: str, search_id: str) -> dict[str, Any]:
         """Load one saved search or raise 404.
@@ -244,33 +228,24 @@ def mount_web_api(  # noqa: C901, PLR0915
         return data
 
     @router.get("/session")
-    def session(request: Request) -> dict[str, Any]:
+    def session(request: Request, user: CurrentUser) -> dict[str, Any]:
         """Return the signed-in user, CSRF token, and app metadata."""
-        user = admin_service.session_user(request)
-        if not user:
-            raise HTTPException(status_code=401, detail="Not authenticated")
-        try:
-            username = admin_service.user_identity(user)
-        except Exception as exc:
-            raise HTTPException(status_code=401, detail="Not authenticated") from exc
-        admin = admin_service.current_admin(request)
         return {
-            "username": username,
-            "display_name": user.get("name") or username,
-            "is_admin": bool(admin),
+            "username": user.username,
+            "display_name": user.display_name,
+            "is_admin": user.is_admin,
             "csrf_token": admin_service.csrf_token(request),
             "app_version": version.get_display_version(),
             "db_version": searching.db_version,
             "data_last_updated": searching.last_updated,
             "environment": version.get_environment(),
-            "dev_mode": version.is_dev_mode(),
+            "dev_mode": version.is_local_environment(),
         }
 
     @router.get("/conversations")
-    def list_conversations(request: Request) -> dict[str, Any]:
+    def list_conversations(user: CurrentUser) -> dict[str, Any]:
         """List the current user's conversations."""
-        username = _require_user(request)
-        rows = conversation_store.get_user_conversations_metadata(username)
+        rows = conversation_store.get_user_conversations_metadata(user.username)
         return {
             "rows": [
                 {
@@ -284,11 +259,13 @@ def mount_web_api(  # noqa: C901, PLR0915
         }
 
     @router.get("/conversations/{conversation_id}")
-    def get_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
+    def get_conversation(conversation_id: str, user: CurrentUser) -> dict[str, Any]:
         """Load one conversation and its display transcript."""
-        username = _require_user(request)
         conversation_id = _require_record_id(conversation_id, "conversation ID")
-        convo = conversation_store.load_single_conversation(username, conversation_id)
+        convo = conversation_store.load_single_conversation(
+            user.username,
+            conversation_id,
+        )
         if convo is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
         messages = convo.get("messages") or []
@@ -307,11 +284,13 @@ def mount_web_api(  # noqa: C901, PLR0915
         }
 
     @router.get("/conversations/{conversation_id}/transcript.pdf")
-    def download_transcript(request: Request, conversation_id: str):
+    def download_transcript(conversation_id: str, user: CurrentUser):
         """Download one conversation transcript as a formatted PDF."""
-        username = _require_user(request)
         conversation_id = _require_record_id(conversation_id, "conversation ID")
-        convo = conversation_store.load_single_conversation(username, conversation_id)
+        convo = conversation_store.load_single_conversation(
+            user.username,
+            conversation_id,
+        )
         if convo is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
         messages = convo.get("messages") or []
@@ -335,29 +314,33 @@ def mount_web_api(  # noqa: C901, PLR0915
         )
 
     @router.post("/conversations/{conversation_id}/delete")
-    def delete_conversation(request: Request, conversation_id: str) -> dict[str, Any]:
+    def delete_conversation(
+        request: Request,
+        conversation_id: str,
+        user: CurrentUser,
+    ) -> dict[str, Any]:
         """Soft-delete a conversation."""
-        username = _require_user(request)
         admin_service.verify_csrf(request)
         conversation_id = _require_record_id(conversation_id, "conversation ID")
-        ok = conversation_store.delete_conversation(username, conversation_id)
+        ok = conversation_store.delete_conversation(user.username, conversation_id)
         return {"ok": ok}
 
     # --- Knowledge search ---
     @router.get("/searches")
-    def list_searches(request: Request) -> dict[str, Any]:
+    def list_searches(user: CurrentUser) -> dict[str, Any]:
         """List the current user's recent knowledge searches."""
-        username = _require_user(request)
         return {
-            "rows": knowledge_search_store.get_user_search_history(username, limit=20)
+            "rows": knowledge_search_store.get_user_search_history(
+                user.username,
+                limit=20,
+            )
         }
 
     @router.get("/searches/{search_id}")
-    def get_search(request: Request, search_id: str) -> dict[str, Any]:
+    def get_search(search_id: str, user: CurrentUser) -> dict[str, Any]:
         """Load one saved search and its result rows."""
-        username = _require_user(request)
         search_id = _require_record_id(search_id, "search ID")
-        data = _load_detailed_search(username, search_id)
+        data = _load_detailed_search(user.username, search_id)
         results = data.get("results")
         records = []
         if isinstance(results, pd.DataFrame) and not results.empty:
@@ -383,16 +366,25 @@ def mount_web_api(  # noqa: C901, PLR0915
         }
 
     @router.post("/searches/{search_id}/delete")
-    def delete_search(request: Request, search_id: str) -> dict[str, Any]:
+    def delete_search(
+        request: Request,
+        search_id: str,
+        user: CurrentUser,
+    ) -> dict[str, Any]:
         """Delete a saved search log."""
-        username = _require_user(request)
         admin_service.verify_csrf(request)
         search_id = _require_record_id(search_id, "search ID")
-        return {"ok": knowledge_search_store.delete_search_log(username, search_id)}
+        return {
+            "ok": knowledge_search_store.delete_search_log(
+                user.username,
+                search_id,
+            )
+        }
 
     @router.post("/search")
     def run_search(  # noqa: PLR0914
         request: Request,
+        user: CurrentUser,
         body: dict[str, Any] | None = None,
     ):
         """Run a knowledge search and return display-ready rows.
@@ -400,7 +392,7 @@ def mount_web_api(  # noqa: C901, PLR0915
         This is a sync route so FastAPI runs the blocking LanceDB/Azure calls
         in its thread pool instead of blocking the event loop.
         """
-        username = _require_user(request)
+        username = user.username
         admin_service.verify_csrf(request)
         body = body or {}
         query = str(body.get("query") or "")
@@ -535,11 +527,10 @@ def mount_web_api(  # noqa: C901, PLR0915
         }
 
     @router.get("/searches/{search_id}/export")
-    def export_search(request: Request, search_id: str):
+    def export_search(search_id: str, user: CurrentUser):
         """Download a saved search as an Excel workbook."""
-        username = _require_user(request)
         search_id = _require_record_id(search_id, "search ID")
-        data = _load_detailed_search(username, search_id)
+        data = _load_detailed_search(user.username, search_id)
         download_dict = data.get("download_dict", {})
         results = download_dict.get("results")
         settings = download_dict.get("settings")
@@ -580,12 +571,15 @@ def mount_web_api(  # noqa: C901, PLR0915
     )
 
     @router.post("/conversations/{conversation_id}/reset-thread")
-    async def reset_thread(request: Request, conversation_id: str) -> dict[str, bool]:
+    async def reset_thread(
+        request: Request,
+        conversation_id: str,
+        user: CurrentUser,
+    ) -> dict[str, bool]:
         """Clear the stored AG-UI branch before an edited message is sent."""
-        username = _require_user(request)
         admin_service.verify_csrf(request)
         conversation_id = _require_record_id(conversation_id, "conversation ID")
-        await snapshot_store.reset(scope=username, thread_id=conversation_id)
+        await snapshot_store.reset(scope=user.username, thread_id=conversation_id)
         return {"ok": True}
 
     class ToolRuntimeAgent:
@@ -766,9 +760,9 @@ def mount_web_api(  # noqa: C901, PLR0915
 
     def _agui_scope(request: Request) -> str:
         """Authenticate an AG-UI run and return its authorization scope."""
-        username = _require_user(request)
+        user = require_user(request)
         admin_service.verify_csrf(request)
-        return username
+        return user.username
 
     add_agent_framework_fastapi_endpoint(
         app,

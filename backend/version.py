@@ -22,7 +22,7 @@ VALID_ENVIRONMENTS = frozenset(
 
 # Only local/test runs may disable production safeguards. Every deployed
 # environment (dev, beta, staging, production) uses secure cookies, requires a
-# session secret, and refuses DEV/NO_LOGIN/NO_LOGS.
+# session secret, and refuses NO_LOGIN/NO_LOGS.
 NON_PRODUCTION_ENVIRONMENTS = frozenset({"local", "test", "testing", "ci"})
 
 _AZURE_HOSTED_ENV_VARS = (
@@ -132,13 +132,13 @@ def logs_disabled() -> bool:
     return os.getenv("NO_LOGS", "false").strip().lower() == "true"
 
 
-def is_dev_mode() -> bool:
-    """Return whether the DEV=true development switch is enabled.
+def is_local_environment() -> bool:
+    """Return whether the app is running with ``APP_ENV=local``.
 
     Returns:
-        bool: True only when DEV is set to a truthy value.
+        bool: True only for the local development environment.
     """
-    return os.getenv("DEV", "false").strip().lower() in {"1", "true", "yes", "on"}
+    return get_environment() == "local"
 
 
 def get_current_version() -> str:

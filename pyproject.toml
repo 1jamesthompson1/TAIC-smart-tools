@@ -10,7 +10,6 @@ dependencies = [
     "openai>=3.0.0,<4",
     "lancedb>=0.41.0,<0.42.0", # Keep in sync with TAIC-engine
     "rich>=13.9.4,<14",
-    "authlib>=1.3.2,<2",
     "fastapi[standard]>=0.162.5,<0.163",
     "starlette[full]>=1.7.0,<2.0",
     "azure-data-tables>=12.6.0,<13",
@@ -41,7 +40,6 @@ dev = [
     "pytest-mock>=3.14.0,<4",
     "pytest-asyncio>=0.24.0,<0.25",
     "pre-commit>=3.0.0,<4",
-    "watchdog>=6.0.0",
     "matplotlib>=3.10.8",
     "tiktoken>=0.12.0",
     "ruff==0.15.21",  # Keep in sync with .pre-commit-config.yaml and .github/workflows/ci.yml

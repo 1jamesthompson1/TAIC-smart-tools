@@ -10,9 +10,6 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/api": backend,
-      "/login": backend,
-      "/logout": backend,
-      "/auth": backend,
       "/documentation": backend,
     },
   },

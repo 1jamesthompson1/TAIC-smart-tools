@@ -6,7 +6,7 @@
  */
 import { useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
-import { ApiError, loadAppSession } from "./api";
+import { ApiError, loadAppSession, redirectToLogin } from "./api";
 import { AdminLayout } from "./components/AdminLayout";
 import { Layout } from "./components/Layout";
 import { Loading } from "./components/Spinner";
@@ -41,7 +41,7 @@ export function App() {
       .then(setSession)
       .catch((caught: unknown) => {
         if (caught instanceof ApiError && caught.status === 401) {
-          window.location.href = "/login";
+          redirectToLogin();
           return;
         }
         setError(caught instanceof Error ? caught.message : String(caught));

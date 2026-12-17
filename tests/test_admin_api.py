@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from http import HTTPStatus
 
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -27,21 +29,11 @@ def api_client(monkeypatch):
     Yields:
         tuple: Test client and fake stores.
     """
-    monkeypatch.setenv("DEV", "false")
     monkeypatch.delenv("NO_LOGIN", raising=False)
+    monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
 
     app = FastAPI()
     app.add_middleware(SessionMiddleware, secret_key="test-secret")  # noqa: S106
-
-    @app.get("/login-as")
-    def login_as(request: Request, email: str):
-        roles = ["TAIC.Admin"] if email == "admin@example.com" else []
-        request.session["user"] = {
-            "name": email,
-            "email": email,
-            "roles": roles,
-        }
-        return {"ok": True}
 
     conversations = FakeConversationStore()
     searches = FakeSearchStore()
@@ -55,8 +47,28 @@ def api_client(monkeypatch):
         yield client, conversations
 
 
-def _login(client: TestClient) -> None:
-    assert client.get("/login-as?email=admin@example.com").status_code == HTTPStatus.OK
+def _principal_header(email: str, roles: list[str]) -> str:
+    """Build a Base64 Easy Auth client principal header.
+
+    Args:
+        email: User email claim.
+        roles: Assigned app role values.
+
+    Returns:
+        str: Encoded client principal header.
+    """
+    claims = [
+        {"typ": "name", "val": email},
+        {"typ": "email", "val": email},
+        *({"typ": "roles", "val": role} for role in roles),
+    ]
+    payload = {"auth_typ": "aad", "claims": claims}
+    return base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+
+
+def _login(client: TestClient, email: str = "admin@example.com") -> None:
+    roles = ["TAIC.Admin"] if email == "admin@example.com" else []
+    client.headers["x-ms-client-principal"] = _principal_header(email, roles)
 
 
 def _csrf(client: TestClient) -> str:
@@ -74,7 +86,7 @@ def test_api_requires_login(api_client):
 def test_api_rejects_non_admin(api_client):
     """A signed-in non-admin receives 403."""
     client, *_ = api_client
-    client.get("/login-as?email=someone@example.com")
+    _login(client, "someone@example.com")
     assert client.get("/api/admin/session").status_code == HTTPStatus.FORBIDDEN
 
 

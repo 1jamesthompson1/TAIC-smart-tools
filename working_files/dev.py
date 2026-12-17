@@ -1,7 +1,7 @@
 """Development server for TAIC Smart Tools.
 
-Builds the SPA frontend, runs the FastAPI app, and auto-rebuilds
-documentation when files change.
+Builds the SPA frontend when its sources changed, then hands off to the
+built-in FastAPI CLI development server (auto-reload) as one command.
 
 Usage:
     uv run working_files/dev.py [--port PORT]
@@ -14,11 +14,7 @@ import os
 import shutil
 import socket
 import subprocess  # noqa: S404
-import time
 from pathlib import Path
-
-from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
 
 logging.basicConfig(format="%(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -26,6 +22,15 @@ logger = logging.getLogger(__name__)
 MAX_PORT = 65535
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
+_FRONTEND_BUILD_INPUTS = (
+    "src",
+    "public",
+    "index.html",
+    "package.json",
+    "package-lock.json",
+    "vite.config.ts",
+    "tsconfig.json",
+)
 
 
 def resolve_executable(name: str) -> str:
@@ -159,18 +164,60 @@ def _git_metadata() -> None:
         os.environ.setdefault("GIT_COMMIT", commit)
 
 
-def build_frontend() -> None:
-    """Build the admin SPA into ``frontend/dist``.
+def _latest_mtime(path: Path) -> float:
+    """Return the newest modification time under ``path``.
 
-    Installs frontend dependencies when ``node_modules`` is missing, then runs
-    the production Vite build. FastAPI serves the resulting files from
-    ``/admin``.
+    Args:
+        path: File or directory to inspect.
+
+    Returns:
+        float: Newest mtime, or 0.0 when missing.
+    """
+    if not path.exists():
+        return 0.0
+    if path.is_file():
+        return path.stat().st_mtime
+    newest = 0.0
+    for candidate in path.rglob("*"):
+        if candidate.is_file():
+            newest = max(newest, candidate.stat().st_mtime)
+    return newest
+
+
+def frontend_build_needed() -> bool:
+    """Return whether the SPA build is missing or older than its inputs.
+
+    Returns:
+        bool: True when ``npm run build`` should run.
+    """
+    dist_index = FRONTEND_DIR / "dist" / "index.html"
+    if not dist_index.is_file():
+        return True
+    built_at = dist_index.stat().st_mtime
+    return any(
+        _latest_mtime(FRONTEND_DIR / name) > built_at
+        for name in _FRONTEND_BUILD_INPUTS
+        if (FRONTEND_DIR / name).exists()
+    )
+
+
+def build_frontend(*, force: bool = False) -> None:
+    """Build the SPA into ``frontend/dist`` when needed.
+
+    Installs dependencies with ``npm ci`` when ``node_modules`` is missing,
+    then runs the production Vite build.
+
+    Args:
+        force: Build even when ``frontend/dist`` is already up to date.
 
     Raises:
         RuntimeError: If dependency installation or the build fails.
     """
     if not (FRONTEND_DIR / "package.json").is_file():
-        logger.info("No frontend/package.json; skipping admin build.")
+        logger.info("No frontend/package.json; skipping SPA build.")
+        return
+    if not force and not frontend_build_needed():
+        logger.info("✅ SPA frontend is up to date.")
         return
 
     npm = resolve_executable("npm")
@@ -202,174 +249,17 @@ def build_frontend() -> None:
         detail = (build.stderr or build.stdout or "").strip()
         msg = f"npm run build failed in {FRONTEND_DIR}: {detail}"
         raise RuntimeError(msg)
-    logger.info("✅ Admin frontend built.")
+    logger.info("✅ SPA frontend built.")
 
 
-class DocsRebuilder(FileSystemEventHandler):
-    """Handles file system events and triggers documentation rebuilds."""
-
-    def __init__(self):
-        """Initialize the docs rebuilder with debouncing settings."""
-        self.last_rebuild = 0
-        self.debounce_seconds = 1.5
-        self.pending_rebuild = False
-
-    @staticmethod
-    def should_rebuild(event):
-        """Check if the event should trigger a rebuild.
-
-        Args:
-            event: The file system event to check.
-
-        Returns:
-            True if the event should trigger a rebuild, False otherwise.
-        """
-        if event.is_directory:
-            return False
-
-        path = Path(event.src_path)
-
-        # Watch for markdown files in docs/
-        if path.suffix == ".md" and "docs" in path.parts:
-            return True
-
-        # Watch for Python files in backend/
-        if path.suffix == ".py" and "backend" in path.parts:
-            return True
-
-        # Watch for specific files in the root
-        return path.name in {"mkdocs.yml", "app.py"}
-
-    def on_modified(self, event):
-        """Handle file modification events."""
-        if self.should_rebuild(event):
-            self.schedule_rebuild(event.src_path)
-
-    def on_created(self, event):
-        """Handle file creation events."""
-        if self.should_rebuild(event):
-            self.schedule_rebuild(event.src_path)
-
-    def schedule_rebuild(self, path):
-        """Schedule a rebuild with debouncing."""
-        current_time = time.time()
-        self.pending_rebuild = True
-
-        if current_time - self.last_rebuild < self.debounce_seconds:
-            return
-
-        self.rebuild_docs(path)
-
-    def rebuild_docs(self, changed_file):
-        """Execute the documentation build."""
-        self.last_rebuild = time.time()
-        self.pending_rebuild = False
-
-        logger.debug("\n🔄 Change detected: %s", Path(changed_file).name)
-        # Use DEBUG to avoid spamming production/dev INFO logs during vector search
-        logger.debug("📚 Rebuilding docs... (triggered by %s)", Path(changed_file).name)
-
-        try:
-            result = subprocess.run(  # noqa: S603
-                [
-                    resolve_executable("uv"),
-                    "run",
-                    resolve_executable("zensical"),
-                    "build",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-
-            if result.returncode == 0:
-                logger.debug("✅ Done!")
-            else:
-                logger.error("❌ Failed!")
-                if result.stderr:
-                    logger.error("   %s", result.stderr.strip())
-        except Exception:
-            logger.exception("❌ Error failed to rebuild docs")
-
-
-def start_docs_watcher():
-    """Start watching files and rebuilding docs.
-
-    Returns:
-        A tuple containing the observer and event handler instances.
-    """
-
-    def _abort_build():
-        raise SystemExit(1) from None
-
-    # Initial build
-    logger.info("📚 Building documentation...")
-    try:
-        result = subprocess.run(  # noqa: S603
-            [
-                resolve_executable("uv"),
-                "run",
-                resolve_executable("zensical"),
-                "build",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            logger.info("✅")
-        else:
-            logger.error("❌ Failed to build documentation!")
-            if result.stderr:
-                logger.error("Error details: %s", result.stderr.strip())
-            logger.error("\nPlease fix documentation errors and try again.")
-            _abort_build()
-    except subprocess.TimeoutExpired:
-        logger.exception("❌ Documentation build timed out!")
-        _abort_build()
-    except Exception:
-        logger.exception("❌ Failed to build documentation")
-        _abort_build()
-
-    event_handler = DocsRebuilder()
-    observer = Observer()
-
-    # Watch docs and backend directories
-    observer.schedule(event_handler, "docs", recursive=True)
-    observer.schedule(event_handler, "backend", recursive=True)
-    observer.schedule(event_handler, ".", recursive=False)
-
-    observer.start()
-    return observer, event_handler
-
-
-def _report_app_process_exit(app_process, port: int) -> None:
-    """Log why the application process stopped."""
-    _, stderr = app_process.communicate()
-    stderr = stderr or ""
-
-    if "Address already in use" in stderr or "OSError" in stderr:
-        logger.error(
-            "\n❌ Cannot start application - Port %s is already in use!",
-            port,
-        )
-        logger.error("   Choose a different port with --port.")
-        if stderr:
-            logger.error("\n   Error details:\n%s", stderr)
-    else:
-        logger.error("\n❌ Application process ended unexpectedly")
-
-
-def main(port: int = 7860):  # noqa: C901, PLR0915
-    """Start all development services.
+def main(port: int = 7860) -> None:
+    """Build the SPA if needed and exec FastAPI's development server.
 
     Args:
         port: Preferred port. The next free port is used when this one is busy.
 
     Raises:
-        SystemExit: If the documentation build or app startup fails.
+        SystemExit: If the port check, frontend build, or FastAPI startup fails.
     """
     _git_metadata()
     requested_port = port
@@ -392,96 +282,36 @@ def main(port: int = 7860):  # noqa: C901, PLR0915
     logger.info("  📱 App:          http://localhost:%s", port)
     logger.info("  🛠️  Admin:       http://localhost:%s/admin", port)
     logger.info("  📚 Docs:        http://localhost:%s/documentation", port)
-    logger.info("Auto-reload enabled for:")
-    logger.info("  • Python files (app.py, backend/)")
-    logger.info("  • Documentation (docs/, mkdocs.yml)\n")
-    logger.info("Press Ctrl+C to stop all services")
+    logger.info("Auto-reload enabled for Python/API changes.")
+    logger.info("Press Ctrl+C to stop the server")
     logger.info("%s\n", "=" * 50)
 
-    # Build the admin before starting the app so FastAPI serves current assets.
     try:
         build_frontend()
     except Exception:
         logger.exception("❌ Failed to build SPA frontend")
         raise SystemExit(1) from None
 
-    # Start docs watcher - this will exit if build fails
-    observer, event_handler = start_docs_watcher()
-
-    # Give a moment for initial build
-    time.sleep(1)
-
-    # Start FastAPI app
-    logger.info("📱 Starting app...")
-
+    os.chdir(PROJECT_ROOT)
     try:
-        app_process = subprocess.Popen(  # noqa: S603
-            [
-                resolve_executable("uv"),
-                "run",
-                resolve_executable("uvicorn"),
-                "app:app",
-                "--host",
-                "localhost",
-                "--port",
-                str(port),
-                "--reload",
-                "--timeout-graceful-shutdown",
-                "2",
-            ],
-            text=True,
-        )
-    except Exception:
-        logger.exception("❌ Failed to start application")
-        observer.stop()
-        observer.join()
+        fastapi_cli = resolve_executable("fastapi")
+        command = [
+            fastapi_cli,
+            "dev",
+            "--host",
+            "localhost",
+            "--port",
+            str(port),
+            "app.py",
+        ]
+        logger.info("📱 Starting FastAPI dev server...")
+        os.execvp(command[0], command)  # noqa: S606
+    except (OSError, FileNotFoundError):
+        logger.exception("❌ Failed to start FastAPI dev server")
         raise SystemExit(1) from None
-
-    try:
-        # Watch for pending doc rebuilds
-        while True:
-            time.sleep(1)
-
-            # Check if we have a pending rebuild after debounce
-            if event_handler.pending_rebuild:
-                current_time = time.time()
-                if (
-                    current_time - event_handler.last_rebuild
-                    >= event_handler.debounce_seconds
-                ):
-                    event_handler.rebuild_docs("(batched changes)")
-
-            # Check if app process died
-            if app_process.poll() is not None:
-                _report_app_process_exit(app_process, port)
-                break
-
-    except KeyboardInterrupt:
-        logger.info("\n\n🛑 Shutting down...")
-    finally:
-        # Cleanup
-        observer.stop()
-        observer.join()
-
-        if app_process.poll() is None:
-            app_process.terminate()
-            try:
-                app_process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                app_process.kill()
-
-        logger.info("✅ All services stopped")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run the app and docs locally.")
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=7860,
-        help=(
-            "Preferred port for the app and documentation. The next free port "
-            "is used automatically when this one is busy (default: 7860)."
-        ),
-    )
-    main(port=parser.parse_args().port)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=7860)
+    main(parser.parse_args().port)

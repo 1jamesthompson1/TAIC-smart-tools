@@ -124,6 +124,9 @@ One conversation metadata row in the admin console.
 | <a id="deleted"></a> `deleted` | `boolean` |
 | <a id="deleted_at"></a> `deleted_at` | `string` |
 | <a id="id-1"></a> `id` | `string` |
+| <a id="last_error"></a> `last_error?` | `string` |
+| <a id="last_error_at"></a> `last_error_at?` | `string` |
+| <a id="last_run_status"></a> `last_run_status?` | `string` |
 | <a id="last_updated-1"></a> `last_updated` | `string` |
 | <a id="message_count-1"></a> `message_count` | `number` |
 | <a id="trace_cost"></a> `trace_cost?` | `number` \| `null` |
@@ -178,6 +181,7 @@ Aggregate dashboard counters returned by `/api/admin/overview`.
 | <a id="avg_cost_30d"></a> `avg_cost_30d` | `number` |
 | <a id="avg_user_messages_30d"></a> `avg_user_messages_30d` | `number` |
 | <a id="avg_user_messages_7d"></a> `avg_user_messages_7d` | `number` |
+| <a id="conversation_errors"></a> `conversation_errors` | `number` |
 | <a id="conversations_30d"></a> `conversations_30d` | `number` |
 | <a id="conversations_7d"></a> `conversations_7d` | `number` |
 | <a id="conversations_active"></a> `conversations_active` | `number` |

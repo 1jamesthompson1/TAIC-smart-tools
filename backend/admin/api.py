@@ -21,6 +21,7 @@ from backend.usage import NZD_PER_USD, calculate_cost
 
 from . import service as admin_service
 from . import telemetry as trace_queries
+from .auth import AdminUser, require_admin
 
 logger = logging.getLogger(__name__)
 
@@ -43,27 +44,6 @@ def _require_admin_path(username: str, conversation_id: str) -> tuple[str, str]:
     if not is_valid_record_id(conversation_id):
         raise HTTPException(status_code=400, detail="Invalid conversation ID")
     return username, conversation_id
-
-
-def _require_admin(request: Request) -> str:
-    """Require an allowlisted admin for API calls.
-
-    Args:
-        request: Current request.
-
-    Returns:
-        str: Admin identity.
-
-    Raises:
-        HTTPException: 401 when unauthenticated, 403 when not allowlisted.
-    """
-    identity = admin_service.current_admin(request)
-    if identity:
-        return identity
-    user = request.session.get("user")
-    if user:
-        raise HTTPException(status_code=403, detail="Admin access required")
-    raise HTTPException(status_code=401, detail="Not authenticated")
 
 
 def mount_admin_api(  # noqa: C901, PLR0915
@@ -97,17 +77,16 @@ def mount_admin_api(  # noqa: C901, PLR0915
     router = APIRouter(
         prefix="/api/admin",
         include_in_schema=False,
-        dependencies=[Depends(_admin_headers)],
+        dependencies=[Depends(_admin_headers), Depends(require_admin)],
     )
 
     @router.get("/session")
-    def session(request: Request) -> dict[str, Any]:
+    def session(request: Request, admin: AdminUser) -> dict[str, Any]:
         """Return the signed-in admin and a CSRF token.
 
         Returns:
             dict[str, Any]: Session metadata.
         """
-        admin = _require_admin(request)
         return {
             "admin": admin,
             "csrf_token": admin_service.csrf_token(request),
@@ -118,20 +97,17 @@ def mount_admin_api(  # noqa: C901, PLR0915
 
     @router.get("/overview")
     def overview(
-        request: Request,
         *,
         app_version: str = "",
     ) -> dict[str, Any]:
         """Return dashboard totals and recent records.
 
         Args:
-            request: Current request.
             app_version: Restrict statistics to one application version.
 
         Returns:
             dict[str, Any]: Dashboard payload.
         """
-        _require_admin(request)
         with ThreadPoolExecutor(max_workers=3) as executor:
             conversations_future = executor.submit(
                 admin_service.safe_records,
@@ -192,7 +168,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
 
     @router.get("/conversations")
     def conversations(
-        request: Request,
         *,
         q: str = "",
         username: str = "",
@@ -204,7 +179,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
         Returns:
             dict[str, Any]: Paginated conversations.
         """
-        _require_admin(request)
         rows = admin_service.safe_records(
             lambda: conversation_store.list_all_conversations(include_deleted=True),
             label="conversations",
@@ -233,7 +207,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
 
     @router.get("/conversations/{username}/{conversation_id}")
     def conversation_detail(
-        request: Request,
         username: str,
         conversation_id: str,
     ) -> dict[str, Any]:
@@ -245,7 +218,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
         Raises:
             HTTPException: When the conversation does not exist.
         """
-        _require_admin(request)
         username, conversation_id = _require_admin_path(username, conversation_id)
         conversation = conversation_store.load_single_conversation(
             username,
@@ -324,7 +296,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
 
     @router.get("/conversations/{username}/{conversation_id}/raw")
     def conversation_raw(
-        request: Request,
         username: str,
         conversation_id: str,
     ) -> Response:
@@ -336,7 +307,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
         Raises:
             HTTPException: When the conversation does not exist.
         """
-        _require_admin(request)
         username, conversation_id = _require_admin_path(username, conversation_id)
         conversation = conversation_store.load_single_conversation(
             username,
@@ -360,13 +330,13 @@ def mount_admin_api(  # noqa: C901, PLR0915
         request: Request,
         username: str,
         conversation_id: str,
+        admin: AdminUser,
     ) -> dict[str, Any]:
         """Soft-delete a conversation.
 
         Returns:
             dict[str, Any]: Operation result.
         """
-        admin = _require_admin(request)
         admin_service.verify_csrf(request)
         username, conversation_id = _require_admin_path(username, conversation_id)
         ok = conversation_store.delete_conversation(username, conversation_id)
@@ -387,13 +357,13 @@ def mount_admin_api(  # noqa: C901, PLR0915
         request: Request,
         username: str,
         conversation_id: str,
+        admin: AdminUser,
     ) -> dict[str, Any]:
         """Restore a soft-deleted conversation.
 
         Returns:
             dict[str, Any]: Operation result.
         """
-        admin = _require_admin(request)
         admin_service.verify_csrf(request)
         username, conversation_id = _require_admin_path(username, conversation_id)
         ok = conversation_store.restore_conversation(username, conversation_id)
@@ -414,6 +384,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
         request: Request,
         username: str,
         conversation_id: str,
+        admin: AdminUser,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Permanently delete a conversation.
@@ -424,7 +395,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
         Raises:
             HTTPException: When confirmation does not match.
         """
-        admin = _require_admin(request)
         admin_service.verify_csrf(request)
         username, conversation_id = _require_admin_path(username, conversation_id)
         confirm = str((payload or {}).get("confirm") or "").strip()
@@ -448,7 +418,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
 
     @router.get("/searches")
     def searches(
-        request: Request,
         *,
         q: str = "",
         username: str = "",
@@ -460,7 +429,6 @@ def mount_admin_api(  # noqa: C901, PLR0915
         Returns:
             dict[str, Any]: Paginated searches.
         """
-        _require_admin(request)
         rows = admin_service.safe_records(
             knowledge_search_store.list_all_search_logs,
             label="searches",

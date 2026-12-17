@@ -87,9 +87,6 @@ jobs:
       KNOWLEDGE_SEARCH_LOGS_TABLE_NAME: ${{ secrets.KNOWLEDGE_SEARCH_LOGS_TABLE_NAME }}
       VECTORDB_PATH: ${{ secrets.VECTORDB_PATH }}
       VECTORDB_TABLE_NAME: ${{ secrets.VECTORDB_TABLE_NAME }}
-      CLIENT_ID: ${{ secrets.CLIENT_ID }}
-      CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
-      TENANT_ID: ${{ secrets.TENANT_ID }}
 
     steps:
     - uses: actions/checkout@v4

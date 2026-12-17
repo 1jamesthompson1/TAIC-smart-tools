@@ -33,6 +33,13 @@ export function getCsrfToken(): string {
   return csrfToken;
 }
 
+/** Redirect the browser to App Service Easy Auth sign-in. */
+export function redirectToLogin(): void {
+  if (window.location.pathname.startsWith("/.auth/")) return;
+  const target = `${window.location.pathname}${window.location.search}`;
+  window.location.href = `/.auth/login/aad?post_login_redirect_uri=${encodeURIComponent(target)}`;
+}
+
 async function request<T>(
   root: string,
   path: string,
@@ -52,7 +59,7 @@ async function request<T>(
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401) {
-      window.location.href = "/login";
+      redirectToLogin();
     }
     throw new ApiError(
       response.status,

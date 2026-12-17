@@ -7,7 +7,8 @@ High-level overview of TAIC Smart Tools architecture.
 ### Frontend
 - **React + TypeScript SPA**: Unified assistant chat, knowledge search, and
   admin console served by FastAPI at `/`
-- **FastAPI**: JSON/AG-UI API, admin JSON API, authentication, and SPA routing
+- **FastAPI**: JSON/AG-UI API, admin JSON API, Easy Auth claim handling, and
+  SPA routing
 - **Zensical**: Generated documentation site at `/documentation`
 
 ### Backend Modules
@@ -117,8 +118,11 @@ A React/TypeScript SPA served by FastAPI at `/admin`, backed by the JSON API
 under `/api/admin`. Server-side data helpers live in
 `backend/admin/service.py`; there is no Jinja admin in the application. The
 console is available only to signed-in users who have the fixed Entra app role
-value `TAIC.Admin`. Role values come from the signed OIDC `roles` claim; there
-is no email allowlist.
+value `TAIC.Admin`. Role values come from the Easy Auth client principal
+(`roles` or the claims-mapped role URI); there is no email allowlist.
+Authentication is provided by Azure App Service built-in authentication
+(Easy Auth); the app reads `X-MS-CLIENT-PRINCIPAL` only when
+`WEBSITE_AUTH_ENABLED=true`.
 
 - **Overview**: conversation, message, user, search, error, token, and API-cost
   totals, plus recent conversations and errors.
@@ -131,7 +135,8 @@ All mutating API routes require the session CSRF token from
 `/api/admin/session`. Admin views and mutations are written to the application
 log with the admin identity and target record. FastAPI serves the compiled SPA
 from `frontend/dist`; during frontend development, Vite serves the SPA and
-proxies `/api`, `/login`, and `/logout` back to FastAPI.
+proxies `/api` and `/documentation` back to FastAPI. Sign-in and sign-out are
+handled directly by App Service Easy Auth under `/.auth/`.
 
 `backend/admin/telemetry.py` queries Application Insights by
 `gen_ai.conversation.id`. Conversation detail shows each `taic.turn` trace,
@@ -194,8 +199,12 @@ only with `APP_ENV`, and startup rejects missing or unrecognised values.
 `local`, `test`, `testing`, and `ci` are non-production; they are refused when
 the process is running on Azure. `dev`, `beta`, `staging`, and `production`
 all enforce production safeguards: secure session cookies, a required
-`SESSION_SECRET_KEY`, and refusal of `DEV`, `NO_LOGIN`, and `NO_LOGS`. Sessions
-expire after three days. Local development uses `APP_ENV=local` and is
+`SESSION_SECRET_KEY`, App Service Easy Auth (`WEBSITE_AUTH_ENABLED=true`), and
+refusal of `NO_LOGIN` and `NO_LOGS`. Non-production environments
+(`local`/`test`/`testing`/`ci`) allow `NO_LOGIN` and `NO_LOGS`; `NO_LOGIN`
+uses the synthetic `DEV_EMAIL` user with the admin role. The app-side CSRF
+session cookie expires after three days; user sign-in sessions are managed by
+Easy Auth. Local development uses `APP_ENV=local` and is
 displayed as `local`, or `local-<branch>-<commit>` when `working_files/dev.py`
 supplies git metadata. Deployed dev/beta slots display the branch/commit label;
 staging and production display the plain semver. The admin usage overview can
@@ -218,7 +227,7 @@ assistant regression checks and are not part of the runtime container.
 - **Azure Monitor Application Insights**: Agent traces and observability
 - **LanceDB**: Vector database
 - **Azure Storage**: Data persistence
-- **OAuth 2.0**: Authentication via Azure AD
+- **Azure App Service Easy Auth**: Microsoft Entra user authentication
 
 ## Deployment
 

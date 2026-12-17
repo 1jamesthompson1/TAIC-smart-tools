@@ -50,7 +50,7 @@ export function Layout({
         </nav>
         <div className="who">
           <span title={session.username}>{session.display_name}</span>
-          <a href="/logout">
+          <a href="/.auth/logout?post_logout_redirect_uri=/">
             <LogOut size={14} /> Log out
           </a>
         </div>

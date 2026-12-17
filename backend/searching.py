@@ -358,9 +358,9 @@ class Searcher:
             if not account_name:
                 msg = "AZURE_STORAGE_ACCOUNT_NAME is required for az:// vector DB URIs"
                 raise ValueError(msg)
-            # Pass an explicit bearer token: LanceDB otherwise reads
-            # CLIENT_ID / CLIENT_SECRET / TENANT_ID (the app's OAuth settings)
-            # as an Azure service principal. The token is short-lived; this is
+            # Pass an explicit bearer token so LanceDB uses the same Entra
+            # identity as the rest of the app instead of looking for a service
+            # principal in the environment. The token is short-lived; this is
             # intended for CI where the vector DB is read remotely.
             storage_token = (
                 get_credential()

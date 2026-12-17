@@ -1,11 +1,16 @@
 """Tests for the shared admin authorization/data helpers."""
 
+import base64
+import json
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 from backend.admin import service as admin_service
 from backend.admin.service import current_admin
+
+HTTP_FORBIDDEN = 403
 
 
 def test_version_usage_orders_by_latest_activity():
@@ -92,48 +97,217 @@ def test_user_identity_normalises_email():
     )
 
 
-def _request(user: dict) -> SimpleNamespace:
-    """Build a minimal request-like object for authorization tests.
+def _principal_header(claims: list[dict[str, str]], **extra: str) -> str:
+    """Encode a principal payload as the Easy Auth header value.
+
+    Args:
+        claims: Entra claim entries.
+        **extra: Additional top-level principal metadata.
 
     Returns:
-        SimpleNamespace: Object with a session mapping.
+        str: Encoded client principal header.
     """
-    return SimpleNamespace(session={"user": user})
+    payload = {"auth_typ": "aad", "claims": claims, **extra}
+    raw = json.dumps(payload).encode("utf-8")
+    return base64.b64encode(raw).decode("ascii")
 
 
-def test_current_admin_accepts_assigned_app_role():
-    """An assigned Entra app role grants admin access."""
-    request = _request(
-        {
-            "email": "Admin@Example.com",
-            "roles": ["TAIC.Admin"],
-        },
+def _request(claims: list[dict[str, str]] | None = None) -> SimpleNamespace:
+    """Build a minimal request-like object with Easy Auth headers.
+
+    Returns:
+        SimpleNamespace: Object with headers and a session mapping.
+    """
+    headers = {}
+    if claims is not None:
+        headers["x-ms-client-principal"] = _principal_header(claims)
+    return SimpleNamespace(headers=headers, session={})
+
+
+def test_decode_client_principal_normalises_entra_claims():
+    """Standard Entra claims map to the app's user shape."""
+    header = _principal_header(
+        [
+            {"typ": "name", "val": "Ada Admin"},
+            {"typ": "preferred_username", "val": "Ada.Admin@TAIC.org.nz"},
+            {"typ": "email", "val": "ada.admin@taic.org.nz"},
+            {"typ": "roles", "val": "TAIC.User"},
+            {"typ": "roles", "val": "TAIC.Admin"},
+        ],
     )
 
-    assert current_admin(request) == "admin@example.com"
+    user = admin_service.decode_client_principal(header)
+
+    assert user is not None
+    assert user["name"] == "Ada Admin"
+    assert user["email"] == "ada.admin@taic.org.nz"
+    assert user["roles"] == ["TAIC.User", "TAIC.Admin"]
 
 
-def test_current_admin_accepts_role_from_nested_userinfo():
-    """Authlib may nest roles under userinfo."""
-    request = _request(
-        {
-            "userinfo": {
-                "email": "admin@example.com",
-                "roles": ["taic.admin"],
+def test_decode_client_principal_accepts_mapped_claims():
+    """Claims-mapped URIs and preferred_username still resolve correctly."""
+    header = _principal_header(
+        [
+            {
+                "typ": "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
+                "val": "Mapped Admin",
             },
-        },
+            {
+                "typ": (
+                    "http://schemas.microsoft.com/ws/2008/06/identity/"
+                    "claims/role"
+                ),
+                "val": "TAIC.Admin",
+            },
+            {"typ": "preferred_username", "val": "mapped@taic.org.nz"},
+        ],
+    )
+
+    user = admin_service.decode_client_principal(header)
+
+    assert user is not None
+    assert user["name"] == "Mapped Admin"
+    assert user["email"] == "mapped@taic.org.nz"
+    assert user["roles"] == ["TAIC.Admin"]
+
+
+def test_decode_client_principal_ignores_extra_fields():
+    """Extra Easy Auth/Entra fields and claims are tolerated."""
+    header = _principal_header(
+        [
+            {"typ": "email", "val": "extra@taic.org.nz"},
+            {"typ": "groups", "val": "some-group"},
+        ],
+        extra_field="ignored",
+    )
+
+    user = admin_service.decode_client_principal(header)
+
+    assert user is not None
+    assert user["email"] == "extra@taic.org.nz"
+
+
+def test_decode_client_principal_rejects_non_string_claim_values():
+    """Malformed claim values are rejected rather than coerced."""
+    payload = {
+        "auth_typ": "aad",
+        "claims": [{"typ": "email", "val": 123}],
+    }
+    header = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
+
+    assert admin_service.decode_client_principal(header) is None
+
+
+@pytest.mark.parametrize("header", [None, "", "not-base64!!", "e30="])
+def test_decode_client_principal_rejects_malformed_headers(header):
+    """Malformed or claimant-less headers are ignored."""
+    assert admin_service.decode_client_principal(header) is None
+
+
+def test_current_user_and_admin_dependencies_are_per_request(monkeypatch):
+    """Dependencies keep separate identity and role state per request."""
+    monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
+    admin_request = _request(
+        [
+            {"typ": "email", "val": "admin@example.com"},
+            {"typ": "roles", "val": "TAIC.Admin"},
+        ],
+    )
+    user_request = _request([{"typ": "email", "val": "user@example.com"}])
+
+    admin = admin_service.require_user(admin_request)
+    user = admin_service.require_user(user_request)
+
+    assert admin.username == "admin@example.com"
+    assert admin.is_admin is True
+    assert user.username == "user@example.com"
+    assert user.is_admin is False
+    assert admin_service.require_admin(admin) == "admin@example.com"
+    with pytest.raises(HTTPException) as exc:
+        admin_service.require_admin(user)
+    assert exc.value.status_code == HTTP_FORBIDDEN
+
+
+def test_easy_auth_headers_are_ignored_when_disabled(monkeypatch):
+    """Client-supplied principal headers do not authenticate without Easy Auth."""
+    monkeypatch.delenv("WEBSITE_AUTH_ENABLED", raising=False)
+    monkeypatch.setenv("NO_LOGIN", "false")
+    request = _request(
+        [
+            {"typ": "email", "val": "admin@example.com"},
+            {"typ": "roles", "val": "TAIC.Admin"},
+        ],
+    )
+
+    assert admin_service.request_user(request) == {}
+    assert current_admin(request) is None
+
+
+def test_current_admin_accepts_assigned_app_role(monkeypatch):
+    """An assigned Entra app role grants admin access."""
+    monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
+    request = _request(
+        [
+            {"typ": "email", "val": "Admin@Example.com"},
+            {"typ": "roles", "val": "TAIC.Admin"},
+        ],
     )
 
     assert current_admin(request) == "admin@example.com"
 
 
-def test_current_admin_rejects_unassigned_role():
-    """A different app role does not grant admin access."""
+def test_current_admin_accepts_claims_mapped_role(monkeypatch):
+    """Claims-mapped role URIs also grant admin access."""
+    monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
     request = _request(
-        {
-            "email": "user@example.com",
-            "roles": ["TAIC.User"],
-        },
+        [
+            {"typ": "email", "val": "admin@example.com"},
+            {
+                "typ": (
+                    "http://schemas.microsoft.com/ws/2008/06/identity/"
+                    "claims/role"
+                ),
+                "val": "taic.admin",
+            },
+        ],
+    )
+
+    assert current_admin(request) == "admin@example.com"
+
+
+def test_current_admin_rejects_unassigned_role(monkeypatch):
+    """A different app role does not grant admin access."""
+    monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
+    request = _request(
+        [
+            {"typ": "email", "val": "user@example.com"},
+            {"typ": "roles", "val": "TAIC.User"},
+        ],
     )
 
     assert current_admin(request) is None
+
+
+def test_local_no_login_user_is_always_admin(monkeypatch):
+    """The synthetic local user receives the real admin role automatically."""
+    monkeypatch.setenv("APP_ENV", "local")
+    monkeypatch.setenv("NO_LOGIN", "true")
+    monkeypatch.setenv("DEV_EMAIL", "dev@taic.org.nz")
+    monkeypatch.delenv("WEBSITE_AUTH_ENABLED", raising=False)
+
+    user = admin_service.require_user(_request())
+
+    assert user.username == "dev@taic.org.nz"
+    assert user.is_admin is True
+    assert admin_service.require_admin(user) == "dev@taic.org.nz"
+    assert current_admin(_request()) == "dev@taic.org.nz"
+
+
+def test_no_login_is_ignored_in_production_even_without_startup_validation(monkeypatch):
+    """Production requests never fall back to the synthetic local user."""
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("NO_LOGIN", "true")
+    monkeypatch.setenv("DEV_EMAIL", "dev@taic.org.nz")
+    monkeypatch.delenv("WEBSITE_AUTH_ENABLED", raising=False)
+
+    assert admin_service.request_user(_request()) == {}

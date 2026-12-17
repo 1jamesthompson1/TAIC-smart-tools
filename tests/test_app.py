@@ -1,5 +1,7 @@
 """Tests for the main application module."""
 
+import base64
+import json
 import os
 
 import pytest
@@ -9,6 +11,8 @@ from app import validate_runtime_config
 from backend import storage
 
 UNAUTHORIZED = 401
+HTTP_NOT_FOUND = 404
+HTTP_OK = 200
 AZURE_HOSTING_VARS = (
     "WEBSITE_SITE_NAME",
     "WEBSITE_INSTANCE_ID",
@@ -41,11 +45,21 @@ class TestAppSmoke:
         assert response.status_code in {200, 503}
 
     @staticmethod
-    def test_legacy_login_page_redirects(client):
-        """The legacy login page URL redirects to /login."""
-        response = client.get("/login-page", follow_redirects=False)
-        assert response.status_code in {302, 307}
-        assert response.headers["location"] == "/login"
+    @pytest.mark.parametrize("path", ["/login", "/logout", "/login-page"])
+    def test_removed_auth_paths_fall_back_to_spa(client, path):
+        """Old auth bookmarks still load the SPA shell."""
+        response = client.get(path, follow_redirects=False)
+        assert response.status_code in {HTTP_OK, 503}
+
+    @staticmethod
+    def test_easy_auth_routes_unavailable_locally(client):
+        """Local `/ .auth` paths return a clear 404 instead of the SPA."""
+        response = client.get(
+            "/.auth/login/aad?post_login_redirect_uri=%2Fchat",
+            follow_redirects=False,
+        )
+        assert response.status_code == HTTP_NOT_FOUND
+        assert "NO_LOGIN=true" in response.json()["detail"]
 
     @staticmethod
     def test_api_session_requires_auth(client):
@@ -54,35 +68,40 @@ class TestAppSmoke:
         assert response.status_code == UNAUTHORIZED
 
     @staticmethod
-    def test_login_endpoint_redirects(client):
-        """The login endpoint initiates OAuth or fails clearly."""
-        response = client.get("/login", follow_redirects=False)
-        assert response.status_code in {302, 307, 500}
+    def test_api_session_reads_easy_auth_principal(client, monkeypatch):
+        """A valid Easy Auth principal authenticates the session API."""
+        monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
+        payload = {
+            "auth_typ": "aad",
+            "claims": [
+                {"typ": "name", "val": "Easy User"},
+                {"typ": "preferred_username", "val": "User@TAIC.org.nz"},
+            ],
+        }
+        header = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
+
+        response = client.get(
+            "/api/session",
+            headers={"x-ms-client-principal": header},
+        )
+
+        assert response.status_code == HTTP_OK
+        body = response.json()
+        assert body["username"] == "user@taic.org.nz"
+        assert body["display_name"] == "Easy User"
+        assert body["is_admin"] is False
 
 
 class TestSecurityConfig:
-    """Tests for the DEV switch, environment, and storage authentication."""
+    """Tests for local development settings, environment, and storage auth."""
 
     @staticmethod
-    def test_dev_required_for_dev_switches(monkeypatch):
-        """NO_LOGIN and NO_LOGS must fail closed unless DEV=true."""
+    def test_local_allows_no_login_and_no_logs(monkeypatch):
+        """APP_ENV=local allows the local no-login/no-logs switches."""
         monkeypatch.setenv("APP_ENV", "local")
-        monkeypatch.delenv("DEV", raising=False)
-        monkeypatch.setenv("NO_LOGIN", "true")
-        monkeypatch.setenv("NO_LOGS", "true")
-        _clear_azure_hosting(monkeypatch)
-
-        with pytest.raises(RuntimeError, match="DEV=true"):
-            validate_runtime_config()
-
-    @staticmethod
-    def test_dev_allows_dev_switches(monkeypatch):
-        """DEV=true permits dev switches in a local environment."""
-        monkeypatch.setenv("DEV", "true")
         monkeypatch.setenv("NO_LOGIN", "true")
         monkeypatch.setenv("NO_LOGS", "true")
         monkeypatch.setenv("DEV_EMAIL", "smart-tools-dev@taic.org.nz")
-        monkeypatch.setenv("APP_ENV", "local")
         _clear_azure_hosting(monkeypatch)
 
         validate_runtime_config()
@@ -90,7 +109,6 @@ class TestSecurityConfig:
     @staticmethod
     def test_no_login_requires_dev_email(monkeypatch):
         """NO_LOGIN fails fast without a valid DEV_EMAIL."""
-        monkeypatch.setenv("DEV", "true")
         monkeypatch.setenv("NO_LOGIN", "true")
         monkeypatch.setenv("APP_ENV", "local")
         monkeypatch.delenv("DEV_EMAIL", raising=False)
@@ -102,7 +120,6 @@ class TestSecurityConfig:
     @staticmethod
     def test_no_login_rejects_invalid_dev_email(monkeypatch):
         """DEV_EMAIL must be an email address, not a display name."""
-        monkeypatch.setenv("DEV", "true")
         monkeypatch.setenv("NO_LOGIN", "true")
         monkeypatch.setenv("DEV_EMAIL", "devuser")
         monkeypatch.setenv("APP_ENV", "local")
@@ -113,14 +130,16 @@ class TestSecurityConfig:
 
     @staticmethod
     @pytest.mark.parametrize("slot", ["dev", "beta", "staging", "production"])
-    def test_dev_refused_on_production_slots(monkeypatch, slot):
-        """DEV=true is refused in every deployed environment."""
-        monkeypatch.setenv("DEV", "true")
+    def test_no_login_and_no_logs_refused_on_production_slots(monkeypatch, slot):
+        """NO_LOGIN and NO_LOGS are refused in every deployed environment."""
         monkeypatch.setenv("APP_ENV", slot)
+        monkeypatch.setenv("NO_LOGIN", "true")
+        monkeypatch.setenv("NO_LOGS", "true")
         monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+        monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
         _clear_azure_hosting(monkeypatch)
 
-        with pytest.raises(RuntimeError, match="DEV=true"):
+        with pytest.raises(RuntimeError, match="NO_LOGIN"):
             validate_runtime_config()
 
     @staticmethod
@@ -131,7 +150,6 @@ class TestSecurityConfig:
             monkeypatch.delenv("APP_ENV", raising=False)
         else:
             monkeypatch.setenv("APP_ENV", app_env)
-        monkeypatch.setenv("DEV", "false")
         _clear_azure_hosting(monkeypatch)
 
         with pytest.raises(RuntimeError, match="APP_ENV"):
@@ -141,9 +159,9 @@ class TestSecurityConfig:
     @pytest.mark.parametrize("slot", ["dev", "beta", "staging", "production"])
     def test_missing_session_secret_refused_in_production(monkeypatch, slot):
         """Every deployed environment requires SESSION_SECRET_KEY."""
-        monkeypatch.setenv("DEV", "false")
         monkeypatch.setenv("APP_ENV", slot)
         monkeypatch.delenv("SESSION_SECRET_KEY", raising=False)
+        monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
         _clear_azure_hosting(monkeypatch)
 
         with pytest.raises(RuntimeError, match="SESSION_SECRET_KEY"):
@@ -151,11 +169,23 @@ class TestSecurityConfig:
 
     @staticmethod
     @pytest.mark.parametrize("slot", ["dev", "beta", "staging", "production"])
-    def test_deployed_environments_accept_with_session_secret(monkeypatch, slot):
-        """A correctly configured deployed environment starts."""
-        monkeypatch.setenv("DEV", "false")
+    def test_missing_easy_auth_refused_in_production(monkeypatch, slot):
+        """Deployed environments must have App Service Easy Auth enabled."""
         monkeypatch.setenv("APP_ENV", slot)
         monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+        monkeypatch.delenv("WEBSITE_AUTH_ENABLED", raising=False)
+        _clear_azure_hosting(monkeypatch)
+
+        with pytest.raises(RuntimeError, match="Easy Auth"):
+            validate_runtime_config()
+
+    @staticmethod
+    @pytest.mark.parametrize("slot", ["dev", "beta", "staging", "production"])
+    def test_deployed_environments_accept_with_session_secret(monkeypatch, slot):
+        """A correctly configured deployed environment starts."""
+        monkeypatch.setenv("APP_ENV", slot)
+        monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
+        monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
         _clear_azure_hosting(monkeypatch)
 
         validate_runtime_config()
@@ -163,7 +193,6 @@ class TestSecurityConfig:
     @staticmethod
     def test_local_environment_refused_on_azure(monkeypatch):
         """A local APP_ENV cannot silently disable safeguards on Azure."""
-        monkeypatch.setenv("DEV", "false")
         monkeypatch.setenv("APP_ENV", "local")
         monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
         monkeypatch.setenv("WEBSITE_SITE_NAME", "taic-smart-tools")
@@ -178,10 +207,13 @@ class TestSecurityConfig:
 
     @staticmethod
     def test_admin_shell_requires_login(client):
-        """The admin shell redirects anonymous users to /login."""
+        """The admin shell redirects anonymous users to Easy Auth sign-in."""
         response = client.get("/admin", follow_redirects=False)
         assert response.status_code in {302, 307}
-        assert response.headers["location"] == "/login"
+        assert (
+            response.headers["location"]
+            == "/.auth/login/aad?post_login_redirect_uri=%2Fadmin"
+        )
 
     @staticmethod
     def test_admin_api_does_not_reflect_foreign_origins(client):

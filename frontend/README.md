@@ -16,11 +16,12 @@ cd frontend
 VITE_API_TARGET=http://localhost:7860 npm run dev
 ```
 
-Open `http://localhost:5173/chat`. Vite proxies `/api`, `/login`, `/logout`,
-`/auth`, and `/documentation` to the FastAPI server.
+Open `http://localhost:5173/chat`. Vite proxies `/api` and `/documentation` to
+the FastAPI server.
 
-`uv run working_files/dev.py` installs dependencies when needed and runs the
-production build automatically before starting FastAPI.
+`uv run working_files/dev.py` installs dependencies when missing and rebuilds
+the production build only when frontend sources changed, then runs FastAPI's
+built-in `fastapi dev` server in one command.
 
 ## Production build
 

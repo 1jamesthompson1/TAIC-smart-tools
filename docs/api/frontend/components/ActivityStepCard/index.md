@@ -41,3 +41,27 @@ Collapsible card shared by the chat and admin transcript views.
 #### Returns
 
 `Element`
+
+***
+
+### ToolOutput()
+
+```ts
+function ToolOutput(__namedParameters): Element;
+```
+
+Render tool output, converting embedded HTML tables into safe React tables.
+
+Everything outside a table stays in a `<pre>` block. Tables are rebuilt from
+parsed text rather than injected as HTML.
+
+#### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `__namedParameters` | \{ `text`: `string`; \} |
+| `__namedParameters.text` | `string` |
+
+#### Returns
+
+`Element`

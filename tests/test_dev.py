@@ -1,6 +1,5 @@
 """Tests for the local development server."""
 
-import logging
 import socket
 from unittest.mock import Mock, patch
 
@@ -50,8 +49,19 @@ def test_build_frontend_skips_without_package(monkeypatch, tmp_path):
     run.assert_not_called()
 
 
+def test_build_frontend_skips_when_up_to_date(monkeypatch):
+    """An unchanged frontend build is reused."""
+    monkeypatch.setattr(dev, "FRONTEND_DIR", dev.PROJECT_ROOT / "frontend")
+    monkeypatch.setattr(dev, "frontend_build_needed", lambda: False)
+
+    with patch.object(dev.subprocess, "run") as run:
+        dev.build_frontend()
+
+    run.assert_not_called()
+
+
 def test_build_frontend_runs_npm_build(monkeypatch, tmp_path):
-    """An existing frontend is built with npm."""
+    """An existing stale frontend is built with npm."""
     frontend = tmp_path / "frontend"
     frontend.mkdir()
     (frontend / "package.json").write_text("{}")
@@ -66,32 +76,29 @@ def test_build_frontend_runs_npm_build(monkeypatch, tmp_path):
     assert run.call_args.args[0] == ["/usr/bin/npm", "run", "build"]
 
 
-def test_main_handles_process_exit_without_captured_stderr(caplog):
-    """An uncaptured stderr stream must not mask the app process failure."""
-    app_process = Mock()
-    app_process.poll.return_value = 1
-    app_process.communicate.return_value = (None, None)
-    observer = Mock()
-    event_handler = Mock(pending_rebuild=False)
-    popen_patch = patch.object(dev.subprocess, "Popen", return_value=app_process)
+def test_main_builds_frontend_and_execs_fastapi_dev(monkeypatch):
+    """The dev command hands off to `fastapi dev` in a single process."""
+    monkeypatch.setattr(dev, "_git_metadata", lambda: None)
+    monkeypatch.setattr(dev, "choose_port", lambda port: port)
+    build_mock = Mock()
+    monkeypatch.setattr(dev, "build_frontend", build_mock)
+    monkeypatch.setattr(dev.os, "chdir", lambda *_: None)
+    monkeypatch.setattr(dev, "resolve_executable", lambda name: f"/usr/bin/{name}")
+    exec_mock = Mock()
+    monkeypatch.setattr(dev.os, "execvp", exec_mock)
 
-    with (
-        patch.object(
-            dev,
-            "start_docs_watcher",
-            return_value=(observer, event_handler),
-        ),
-        popen_patch as mock_popen,
-        patch.object(dev, "choose_port", return_value=7861),
-        patch.object(dev, "build_frontend"),
-        patch.object(dev, "_git_metadata"),
-        patch.object(dev.time, "sleep"),
-        caplog.at_level(logging.ERROR),
-    ):
-        dev.main(port=7861)
+    dev.main(port=7861)
 
-    assert "Application process ended unexpectedly" in caplog.text
-    command = mock_popen.call_args.args[0]
-    assert command[command.index("--port") + 1] == "7861"
-    observer.stop.assert_called_once()
-    observer.join.assert_called_once()
+    build_mock.assert_called_once_with()
+    exec_mock.assert_called_once_with(
+        "/usr/bin/fastapi",
+        [
+            "/usr/bin/fastapi",
+            "dev",
+            "--host",
+            "localhost",
+            "--port",
+            "7861",
+            "app.py",
+        ],
+    )

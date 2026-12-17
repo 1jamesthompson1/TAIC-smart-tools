@@ -5,7 +5,7 @@
  */
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { ApiError, apiFetch, rawConversationUrl } from "../api";
+import { ApiError, apiFetch, rawConversationUrl, redirectToLogin } from "../api";
 import { ActivityStepCard } from "../components/ActivityStepCard";
 import { Loading } from "../components/Spinner";
 import { money, moneyNZD, number, text } from "../format";
@@ -53,7 +53,7 @@ export function ConversationDetailPage() {
       else load();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        window.location.href = "/login";
+        redirectToLogin();
         return;
       }
       setActionError(err instanceof Error ? err.message : String(err));

@@ -8,9 +8,8 @@ import dotenv
 import pytest
 from fastapi.testclient import TestClient
 
-# Configure the test environment before importing app.py: the app refuses
-# development-only switches unless DEV=true.
-os.environ.setdefault("DEV", "true")
+# Configure the test environment before importing app.py. Tests run in a
+# non-production environment without the local no-login/no-logs switches.
 os.environ.setdefault("APP_ENV", "test")
 os.environ["NO_LOGIN"] = "false"
 os.environ["NO_LOGS"] = "false"
@@ -96,9 +95,6 @@ def mock_env_vars(use_real_services):
             tempfile.NamedTemporaryFile(delete=False).name,  # noqa: SIM115
         ),
         "VECTORDB_TABLE_NAME": os.getenv("VECTORDB_TABLE_NAME", "testtable"),
-        "CLIENT_ID": os.getenv("CLIENT_ID", "testclient"),
-        "CLIENT_SECRET": os.getenv("CLIENT_SECRET", "testsecret"),
-        "TENANT_ID": os.getenv("TENANT_ID", "testtenant"),
         "AZURE_OPENAI_ENDPOINT": os.getenv(
             "AZURE_OPENAI_ENDPOINT",
             "https://test.openai.azure.com/",

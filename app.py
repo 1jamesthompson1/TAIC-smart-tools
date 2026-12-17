@@ -1,7 +1,8 @@
 """Main FastAPI application for TAIC Smart Tools.
 
-Serves the unified React SPA, the SPA JSON/AG-UI API, the admin API, and
-Microsoft Entra authentication from one FastAPI process.
+Serves the unified React SPA, the SPA JSON/AG-UI API, and the admin API from
+one FastAPI process. User authentication is delegated to Azure App Service
+built-in authentication (Easy Auth), whose claims arrive in request headers.
 
 The app is built by :func:`create_app`. Storage, the vector database, and the
 assistant are initialized inside the FastAPI lifespan so importing the module
@@ -17,14 +18,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import dotenv
 import uvicorn
-from authlib.integrations.starlette_client import OAuth, OAuthError
 from azure.data.tables import TableServiceClient
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
-from starlette.config import Config
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.staticfiles import StaticFiles
@@ -39,10 +39,15 @@ from tenacity import (
 
 from backend import assistant, searching, storage
 from backend.admin import api as admin_api
-from backend.admin.service import UserIdentityError, current_admin, dev_email
+from backend.admin.service import (
+    UserIdentityError,
+    current_admin,
+    dev_email,
+    easy_auth_enabled,
+    request_user,
+)
 from backend.azure_ai import setup_observability
 from backend.version import (
-    is_dev_mode,
     is_production,
     validate_environment,
 )
@@ -78,8 +83,8 @@ logging.getLogger("backend.assistant").setLevel(logging.INFO)
 dotenv.load_dotenv(override=False)
 _log = logging.getLogger(__name__)
 
-# Sessions expire after three days. Admin role or account changes are not
-# revalidated during the session, so keep this window short.
+# Signed session cookie lifetime for the app-side CSRF token. User
+# authentication and its session lifetime are managed by App Service Easy Auth.
 SESSION_MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 
 FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
@@ -152,15 +157,17 @@ def validate_runtime_config() -> None:
     """Enforce production safety settings before the app starts.
 
     APP_ENV must be explicitly set to a recognised value. Missing or unknown
-    values, local/test environments on Azure, DEV in a deployed environment,
-    and production without a stable SESSION_SECRET_KEY all refuse startup.
+    values, local/test environments on Azure, production without App Service
+    Easy Auth, and production without a stable SESSION_SECRET_KEY all refuse
+    startup. NO_LOGIN and NO_LOGS are only permitted in non-production
+    environments; NO_LOGIN requires DEV_EMAIL.
 
     Raises:
-        RuntimeError: If a production safeguard or DEV switch rule is violated.
+        RuntimeError: If a production safeguard or development setting rule
+            is violated.
     """
     environment = validate_environment()
     production = is_production()
-    dev_mode = is_dev_mode()
     _log.info(
         "Runtime environment: %s (production safeguards: %s)",
         environment,
@@ -168,42 +175,46 @@ def validate_runtime_config() -> None:
     )
 
     if production:
-        if dev_mode:
-            msg = (
-                f"DEV=true is not allowed in the {environment} environment. "
-                "Refusing to start with development mode enabled."
-            )
-            raise RuntimeError(msg)
         if not os.getenv("SESSION_SECRET_KEY"):
             msg = (
                 "SESSION_SECRET_KEY must be set in deployed environments. "
                 f"Refusing to start in the {environment} environment without it."
             )
             raise RuntimeError(msg)
-
-    if dev_mode:
-        if os.getenv("NO_LOGIN", "false").strip().lower() == "true":
-            try:
-                dev_email()
-            except UserIdentityError as exc:
-                raise RuntimeError(str(exc)) from exc
-        _log.warning(
-            "DEV=true: development mode enabled (NO_LOGIN/NO_LOGS may be active). "
-            "Never use this in production.",
-        )
-        return
+        if not easy_auth_enabled():
+            msg = (
+                "App Service Easy Auth must be enabled in deployed environments "
+                "(WEBSITE_AUTH_ENABLED=true). "
+                f"Refusing to start in the {environment} environment without it."
+            )
+            raise RuntimeError(msg)
 
     enabled = [
         name
         for name in ("NO_LOGIN", "NO_LOGS")
         if os.getenv(name, "false").strip().lower() == "true"
     ]
-    if enabled:
+    if production and enabled:
         msg = (
-            f"{', '.join(enabled)} can only be enabled when DEV=true. "
+            f"{', '.join(enabled)} can only be enabled when APP_ENV is "
+            "non-production (local/test/testing/ci). "
             "Refusing to start with development features enabled."
         )
         raise RuntimeError(msg)
+
+    if os.getenv("NO_LOGIN", "false").strip().lower() == "true":
+        try:
+            dev_email()
+        except UserIdentityError as exc:
+            raise RuntimeError(str(exc)) from exc
+
+    if enabled:
+        _log.warning(
+            "%s enabled in the %s environment. Never use NO_LOGIN or NO_LOGS "
+            "in production.",
+            ", ".join(enabled),
+            environment,
+        )
 
 
 def build_docs_if_missing() -> None:
@@ -317,38 +328,6 @@ def _initialize_services() -> AppServices:  # noqa: PLR0914
     )
 
 
-def _build_oauth() -> OAuth:
-    """Register the Microsoft Entra OAuth client.
-
-    Returns:
-        OAuth: Configured Authlib client.
-    """
-    client_id = os.getenv("CLIENT_ID")
-    client_secret = os.getenv("CLIENT_SECRET")
-    tenant_id = os.getenv("TENANT_ID")
-    starlette_config = Config(
-        environ={
-            "AZURE_CLIENT_ID": client_id,
-            "AZURE_CLIENT_SECRET": client_secret,
-        },
-    )
-    oauth = OAuth(starlette_config)
-    oauth.register(
-        name="azure",
-        client_id=client_id,
-        client_secret=client_secret,
-        server_metadata_url=f"https://login.microsoftonline.com/{tenant_id}/v2.0/.well-known/openid-configuration",
-        authorize_url=f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/authorize",
-        authorize_params=None,
-        access_token_url=f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
-        access_token_params=None,
-        refresh_token_url=None,
-        redirect_uri="/auth",
-        client_kwargs={"scope": "openid profile email"},
-    )
-    return oauth
-
-
 def _serve_spa() -> Response:
     """Return the SPA shell or a build-instruction page."""
     if SPA_INDEX.is_file():
@@ -361,50 +340,6 @@ def _serve_spa() -> Response:
             "X-Content-Type-Options": "nosniff",
         },
     )
-
-
-def _register_auth_routes(app: FastAPI, oauth: OAuth) -> None:
-    """Register login, callback, and logout routes.
-
-    Args:
-        app: FastAPI application.
-        oauth: Configured Entra OAuth client.
-    """
-
-    @app.get("/logout")
-    def logout(request: Request):
-        """Log out the current user by clearing the session."""
-        request.session.clear()
-        return RedirectResponse(url="/")
-
-    @app.get("/login")
-    async def login(request: Request):
-        """Initiate Azure AD OAuth login flow."""
-        if (
-            "localhost" not in (request.url.hostname or "")
-            and "https" not in request.url.scheme
-        ):
-            redirect_uri = (
-                "https://" + request.url.hostname + request.url_for("auth").path
-            )
-        else:
-            redirect_uri = request.url_for("auth")
-        return await oauth.azure.authorize_redirect(request, redirect_uri)
-
-    @app.get("/auth")
-    async def auth(request: Request):
-        """Handle the Azure AD OAuth callback and store the user in the session."""
-        try:
-            token = await oauth.azure.authorize_access_token(request)
-            user = await oauth.azure.parse_id_token(
-                token,
-                token["userinfo"]["nonce"],
-            )
-        except (OAuthError, KeyError, TypeError):
-            return RedirectResponse(url="/")
-        request.session.clear()
-        request.session["user"] = user
-        return RedirectResponse(url="/")
 
 
 def _register_probe_routes(app: FastAPI) -> None:
@@ -427,7 +362,7 @@ def _register_probe_routes(app: FastAPI) -> None:
         return {"status": "ready"}
 
 
-def _mount_spa_routes(app: FastAPI) -> None:
+def _mount_spa_routes(app: FastAPI) -> None:  # noqa: C901
     """Mount SPA assets and client routes. Must be called after all APIs.
 
     Args:
@@ -440,11 +375,6 @@ def _mount_spa_routes(app: FastAPI) -> None:
             name="spa-assets",
         )
 
-    @app.get("/login-page", include_in_schema=False)
-    def login_page_legacy():
-        """Redirect the old Gradio login URL to the SPA login flow."""
-        return RedirectResponse(url="/login", status_code=HTTP_302_FOUND)
-
     @app.get("/tools", include_in_schema=False)
     @app.get("/tools/{path:path}", include_in_schema=False)
     def tools_legacy(path: str = ""):  # noqa: ARG001
@@ -456,14 +386,30 @@ def _mount_spa_routes(app: FastAPI) -> None:
     def admin_spa(request: Request, path: str = ""):  # noqa: ARG001
         """Serve the SPA shell to allowlisted admins only."""
         if current_admin(request) is None:
-            target = "/chat" if request.session.get("user") else "/login"
-            return RedirectResponse(url=target)
+            if request_user(request):
+                return RedirectResponse(url="/chat")
+            login_url = (
+                "/.auth/login/aad?post_login_redirect_uri="
+                f"{quote(request.url.path, safe='')}"
+            )
+            return RedirectResponse(url=login_url)
         return _serve_spa()
+
+    @app.get("/.auth/{path:path}", include_in_schema=False)
+    def easy_auth_unavailable(path: str) -> Response:  # noqa: ARG001
+        """Return 404 when App Service Easy Auth is not active locally."""
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "App Service Easy Auth is not active. For local development, "
+                "set APP_ENV=local and NO_LOGIN=true in .env."
+            ),
+        )
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa_catch_all(full_path: str):
         """Serve the SPA for all non-API client routes."""
-        if full_path.startswith(("api/", "documentation/", "assets/")):
+        if full_path.startswith(("api/", "documentation/", "assets/", ".auth/")):
             raise HTTPException(status_code=404, detail="Not found")
         candidate = (FRONTEND_DIST / full_path).resolve()
         try:
@@ -544,7 +490,7 @@ def create_app() -> FastAPI:
         session_secret_key = os.urandom(24).hex()
         _log.warning(
             "SESSION_SECRET_KEY is not set; using a random key for this "
-            "non-production run. Sessions will reset when the app restarts.",
+            "non-production run. CSRF sessions will reset when the app restarts.",
         )
     app.add_middleware(
         SessionMiddleware,
@@ -554,7 +500,6 @@ def create_app() -> FastAPI:
         https_only=is_production(),
     )
 
-    _register_auth_routes(app, _build_oauth())
     _register_probe_routes(app)
     return app
 

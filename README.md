@@ -78,8 +78,8 @@ Login to Azure CLI with `az login` and ensure you have appropriate access to the
 
 4. **Build the SPA frontend (optional)**
 
-`working_files/dev.py` installs and builds the SPA frontend automatically on
-startup. To build it manually or for production:
+`working_files/dev.py` installs frontend dependencies when missing and rebuilds
+the SPA only when its sources changed. To build it manually or for production:
 
 ```bash
 cd frontend
@@ -96,15 +96,19 @@ FastAPI serves `frontend/dist` at `/`. For frontend hot reload, run
 5. **Run the app locally**
 
 ```bash
-# Development mode with auto-reload (app + docs).
+# One command: build SPA if needed, then run FastAPI's dev server (auto-reload).
 # Automatically uses the next free port if 7860 is busy.
 uv run working_files/dev.py
 # Start from a different port instead
 uv run working_files/dev.py --port 7861
 
-# Or run just the app
-uv run uvicorn app:app --host localhost --port 7860 --reload --timeout-graceful-shutdown 2
+# Or run FastAPI's built-in dev command directly
+uv run fastapi dev --port 7860 app.py
 ```
+
+The documentation site is built at startup only if `site/index.html` is missing.
+After editing docs, rebuild it with `uv run zensical build` (or preview with
+`uv run zensical serve`).
 
 6. **Access the application**
 - Open the URL printed by the dev server (normally `http://localhost:7860`)
@@ -160,6 +164,3 @@ The github secretes are required to give access to a managed identity that allwo
 | `VECTORDB_TABLE_NAME` | `all_document_types` |
 | `AZURE_OPENAI_ENDPOINT` | Azure OpenAI endpoint, including `/openai/v1/` |
 | `OPENAI_MODEL` | Model/deployment used by the tests |
-| `CLIENT_ID` | OAuth test client ID (placeholder is fine) |
-| `CLIENT_SECRET` | OAuth test client secret (placeholder is fine) |
-| `TENANT_ID` | OAuth test tenant ID (placeholder is fine) |
