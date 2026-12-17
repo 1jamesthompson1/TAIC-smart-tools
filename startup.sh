@@ -14,9 +14,16 @@ set -Eeuo pipefail
 
 APP_DIR="${APP_DIR:-/app}"
 cd "${APP_DIR}"
+APP_ROOT="$(pwd -P)"
 
 AZCOPY_ATTEMPTS="${AZCOPY_ATTEMPTS:-3}"
 AZCOPY_RETRY_SECONDS="${AZCOPY_RETRY_SECONDS:-5}"
+if ! [[ "${AZCOPY_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]]; then
+    AZCOPY_ATTEMPTS=3
+fi
+if ! [[ "${AZCOPY_RETRY_SECONDS}" =~ ^[0-9]+$ ]]; then
+    AZCOPY_RETRY_SECONDS=5
+fi
 
 run_with_retries() {
     local description="$1"
@@ -47,11 +54,14 @@ if [[ "${VECTORDB_PATH}" == *://* ]]; then
     echo "Using remote vector database at ${VECTORDB_PATH}; skipping local download."
 else
     case "${VECTORDB_PATH}" in
-        /*) VECTORDB_DIR="${VECTORDB_PATH}" ;;
-        *) VECTORDB_DIR="${APP_DIR}/${VECTORDB_PATH}" ;;
+        /*) VECTORDB_DIR_RAW="${VECTORDB_PATH}" ;;
+        *) VECTORDB_DIR_RAW="${APP_ROOT}/${VECTORDB_PATH}" ;;
     esac
 
-    if [[ "${VECTORDB_DIR}" == "/" || "${VECTORDB_DIR}" == "${APP_DIR}" ]]; then
+    # Canonicalise before any existence check, read, or recursive delete so
+    # paths containing ``..`` or symlinks cannot escape APP_ROOT.
+    VECTORDB_DIR="$(realpath -m -- "${VECTORDB_DIR_RAW}")"
+    if [[ -z "${VECTORDB_DIR}" || "${VECTORDB_DIR}" == "/" ]]; then
         echo "Refusing to use unsafe VECTORDB_PATH=${VECTORDB_PATH}" >&2
         exit 1
     fi
@@ -63,12 +73,18 @@ else
         fi
         echo "Using preloaded vector database at ${VECTORDB_DIR}; skipping download."
     else
+        if [[ "${VECTORDB_DIR}" != "${APP_ROOT}/"* ]]; then
+            echo "Refusing to replace vector database outside ${APP_ROOT}: ${VECTORDB_DIR}. Set VECTORDB_SKIP_DOWNLOAD=true for a mounted share." >&2
+            exit 1
+        fi
+
         ACCOUNT_NAME="${AZURE_STORAGE_ACCOUNT_NAME:-taicdocumentsearcherdata}"
         # VECTORDB_DOWNLOAD_PATH may include the container name, e.g.
         # "vectordb/archive/2026-07-25_17-50-08_prod". Default to the live prod prefix.
         VECTORDB_SOURCE="${VECTORDB_DOWNLOAD_PATH:-vectordb/prod}"
         VECTORDB_SOURCE="${VECTORDB_SOURCE#/}"
         VECTORDB_SOURCE="${VECTORDB_SOURCE#vectordb/}"
+        VECTORDB_SOURCE="${VECTORDB_SOURCE%/}"
         VECTORDB_SOURCE_URL="https://${ACCOUNT_NAME}.blob.core.windows.net/vectordb/${VECTORDB_SOURCE}"
 
         # A completion marker holding the source URL distinguishes a finished
@@ -80,10 +96,6 @@ else
             && [[ -d "${VECTORDB_DIR}/all_document_types.lance" ]]; then
             echo "Vector database already exists at ${VECTORDB_DIR}, skipping download..."
         else
-            if [[ "${VECTORDB_DIR}" != "${APP_DIR}/"* ]]; then
-                echo "Refusing to replace vector database outside ${APP_DIR}: ${VECTORDB_DIR}. Set VECTORDB_SKIP_DOWNLOAD=true for a mounted share." >&2
-                exit 1
-            fi
             echo "Vector database not found or incomplete, downloading from ${VECTORDB_SOURCE_URL}..."
             rm -rf "${VECTORDB_DIR}"
             mkdir -p "${VECTORDB_DIR}"
@@ -101,6 +113,9 @@ else
             echo "Vector database download completed!"
         fi
     fi
+
+    # Use the same canonical local path for both the download and the app.
+    export VECTORDB_PATH="${VECTORDB_DIR}"
 fi
 
 PORT="${PORT:-8080}"
@@ -109,3 +124,4 @@ echo "Starting the application on port '${PORT}'..."
 # Start the FastAPI application. Only trust forwarded headers from the known
 # ingress/proxy; set FORWARDED_ALLOW_IPS when that address is not loopback.
 exec uvicorn app:app --host 0.0.0.0 --port "${PORT}" --proxy-headers --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1}"
+

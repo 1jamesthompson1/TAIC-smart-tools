@@ -8,16 +8,27 @@ import pandas as pd
 import plotly.express as px
 import pytest
 
-from app import conversation_store, knowledge_search_store
 from backend.conversation import ConversationHistory
 from backend.searching import SearchParams
+
+
+@pytest.fixture(scope="session")
+def conversation_store(client):
+    """Return the initialized conversation metadata store."""
+    return client.app.state.services.conversation_store
+
+
+@pytest.fixture(scope="session")
+def knowledge_search_store(client):
+    """Return the initialized knowledge-search metadata store."""
+    return client.app.state.services.knowledge_search_store
 
 
 @pytest.mark.skipif(
     os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
     reason="Requires real services",
 )
-def test_conversation_save_and_load(mock_assistant):
+def test_conversation_save_and_load(mock_assistant, conversation_store):
     """Test saving and loading conversations."""
     # Create a conversation snapshot (the canonical content blob)
     conversation_id = str(uuid.uuid4())
@@ -66,7 +77,7 @@ def test_conversation_save_and_load(mock_assistant):
     os.getenv("TEST_USE_REAL_SERVICES", "").lower() != "true",
     reason="Requires real services",
 )
-def test_knowledge_search_logging():
+def test_knowledge_search_logging(knowledge_search_store):
     """Test that knowledge searches are logged."""
     searches = knowledge_search_store.get_user_search_history("testuser")
     pre_number = len(searches)

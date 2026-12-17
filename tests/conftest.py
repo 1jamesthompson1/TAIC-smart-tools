@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
 import dotenv
@@ -169,26 +170,23 @@ def mock_searcher(use_real_services):
             table_name=os.getenv("VECTORDB_TABLE_NAME"),
         )
     else:
-        with patch("backend.searching.Searcher") as mock_searcher_class:
-            mock_searcher = Mock()
-            mock_searcher.db_version = "test-v1.0"
-            mock_searcher.last_updated = "2024-01-01"
-            mock_searcher.all_document_types_table = Mock()
-            mock_searcher.all_document_types_table.schema.names = [
-                "id",
-                "content",
-                "type",
-            ]
-            mock_searcher.all_document_types_table.count_rows.return_value = 1000
-            mock_searcher.row_count = 1000
-            mock_searcher.knowledge_search.return_value = (
-                Mock(),
-                {"total_results": 10, "relevant_results": 5},
-                {},
-            )
-
-            mock_searcher_class.return_value = mock_searcher
-            yield mock_searcher
+        mock_searcher = Mock()
+        mock_searcher.db_version = "test-v1.0"
+        mock_searcher.last_updated = "2024-01-01"
+        mock_searcher.all_document_types_table = Mock()
+        mock_searcher.all_document_types_table.schema.names = [
+            "id",
+            "content",
+            "type",
+        ]
+        mock_searcher.all_document_types_table.count_rows.return_value = 1000
+        mock_searcher.row_count = 1000
+        mock_searcher.knowledge_search.return_value = (
+            Mock(),
+            {"total_results": 10, "relevant_results": 5},
+            {},
+        )
+        yield mock_searcher
 
 
 @pytest.fixture(scope="session")
@@ -222,20 +220,36 @@ def mock_openai(use_real_services):
 def client(
     mock_env_vars,  # noqa: ARG001
     mock_azure_storage,  # noqa: ARG001
-    mock_searcher,  # noqa: ARG001
+    mock_searcher,
     mock_openai,  # noqa: ARG001
+    use_real_services,
 ):
     """Test client for the FastAPI app.
 
     Uses session scope to load only once for all tests, improving performance.
     Dependencies are explicitly listed to ensure proper initialization order.
-    The fixtures are not used in the function body but are required for setup.
+    The Searcher patch is only active during app startup so it does not leak
+    into tests that exercise the real Searcher class.
 
     Yields:
         TestClient instance for the FastAPI app.
     """
-    with TestClient(fastapi_app) as test_client:
+    if use_real_services:
+        with TestClient(fastapi_app) as test_client:
+            yield test_client
+        return
+
+    client_stack = ExitStack()
+    patcher = patch("backend.searching.Searcher", return_value=mock_searcher)
+    patcher.start()
+    try:
+        test_client = client_stack.enter_context(TestClient(fastapi_app))
+    finally:
+        patcher.stop()
+    try:
         yield test_client
+    finally:
+        client_stack.close()
 
 
 @pytest.fixture(scope="session")

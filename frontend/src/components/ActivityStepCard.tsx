@@ -136,7 +136,10 @@ export function ToolOutput({ text }: { text: string }) {
 /** Collapsible card shared by the chat and admin transcript views. */
 export function ActivityStepCard({ step }: { step: ActivityStepView }) {
   return (
-    <details className="tool-step" open={step.running}>
+    <details
+      className={step.kind === "reasoning" ? "tool-step reasoning-step" : "tool-step"}
+      open={step.running}
+    >
       <summary>
         <ChevronRight className="chev" size={14} aria-hidden="true" />
         {step.kind === "tool" && <Wrench size={13} />}

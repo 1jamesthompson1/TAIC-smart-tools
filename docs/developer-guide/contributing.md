@@ -96,17 +96,18 @@ GitHub Secrets table in the README for the full list.
 ## Testing a Deployment Before Merging (TAIC specific)
 
 You can deploy any branch to any slot before merging. The available slots are
-`dev`, `beta`, and `staging` — the `slot-name` variable selects which one:
+`dev`, `beta`, `staging`, and `production` — the `slot` parameter selects which
+one, and `branch` selects the branch to deploy:
 
 ```bash
 # Run the sync pipeline (re-syncs shared environments)
 az pipelines run --name "sync"
 
 # Deploy the current branch to the dev slot
-az pipelines run --name "deploy" --variables run-branch="$(git branch --show-current)" slot-name=dev
+az pipelines run --name "deploy" --parameters branch="$(git branch --show-current)" slot=dev
 
 # Deploy the current branch to the beta slot
-az pipelines run --name "deploy" --variables run-branch="$(git branch --show-current)" slot-name=beta
+az pipelines run --name "deploy" --parameters branch="$(git branch --show-current)" slot=beta
 ```
 
 **What version is shown on the login page and home page:**
