@@ -53,6 +53,15 @@ The sidebar shows your saved conversations.
 
 Conversations save automatically.
 
+### Example question
+
+```
+I would like previous recommendations made by TAIC regarding this Safety issue:
+ Operator’s response to adverse weather conditions is not fit for purpose and is not consistent throughout New Zealand, increasing the risk of an accident occurring.
+
+For each recommendation give me a summary of the report occurrence, the safety issue if present, and the recommendation made. Include url as well.
+```
+
 ## Tips
 
 - Include report IDs or agency IDs when you know them.
