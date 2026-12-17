@@ -1,0 +1,50 @@
+name: Trigger ADO Repo Sync
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_run:
+    workflows: ["Release"]
+    types:
+      - completed
+  workflow_dispatch:
+
+concurrency:
+  group: trigger-ado-repo-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  trigger:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Queue Azure DevOps sync pipeline
+        env:
+          ADO_PAT: ${{ secrets.AZURE_DEVOPS_PAT }}
+          ADO_ORG: NZ-TAIC
+          ADO_PROJECT: AI at TAIC
+          ADO_PIPELINE_ID: ${{ vars.ADO_SYNC_PIPELINE_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ADO_PAT}" ]; then
+            echo "Missing GitHub secret AZURE_DEVOPS_PAT" >&2
+            exit 1
+          fi
+          if [ -z "${ADO_PIPELINE_ID}" ]; then
+            echo "Missing GitHub repository variable ADO_SYNC_PIPELINE_ID" >&2
+            exit 1
+          fi
+
+          project="${ADO_PROJECT// /%20}"
+          curl --fail --silent --show-error \
+            --request POST \
+            --user ":${ADO_PAT}" \
+            --header "Content-Type: application/json" \
+            "https://dev.azure.com/${ADO_ORG}/${project}/_apis/pipelines/${ADO_PIPELINE_ID}/runs?api-version=7.1" \
+            --data '{"resources":{"repositories":{"self":{"refName":"refs/heads/main"}}}}'
