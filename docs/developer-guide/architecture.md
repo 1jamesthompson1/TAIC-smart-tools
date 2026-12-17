@@ -191,7 +191,7 @@ snapshot and derives the display transcript with
 Startup initializes tables, containers, and the vector database through
 `tenacity` retries with bounded exponential backoff. The app
 exposes `/healthz` for liveness and `/readyz` for readiness; container startup
-also retries `azcopy` login/copy operations.
+also retries `azcopy` login/sync operations.
 
 #### Version (`backend/version.py`)
 Version management and compatibility checking. The environment is declared

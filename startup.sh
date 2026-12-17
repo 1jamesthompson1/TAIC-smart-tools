@@ -96,8 +96,7 @@ else
             && [[ -d "${VECTORDB_DIR}/all_document_types.lance" ]]; then
             echo "Vector database already exists at ${VECTORDB_DIR}, skipping download..."
         else
-            echo "Vector database not found or incomplete, downloading from ${VECTORDB_SOURCE_URL}..."
-            rm -rf "${VECTORDB_DIR}"
+            echo "Vector database not found or incomplete, syncing from ${VECTORDB_SOURCE_URL}..."
             mkdir -p "${VECTORDB_DIR}"
 
             # Microsoft Entra / managed identity only: no SAS token or account key.
@@ -108,9 +107,9 @@ else
                 export AZCOPY_MSI_CLIENT_ID="${AZURE_CLIENT_ID}"
             fi
 
-            run_with_retries "azcopy copy" azcopy cp "${VECTORDB_SOURCE_URL}/*" "${VECTORDB_DIR}" --recursive --overwrite=true
+            run_with_retries "azcopy sync" azcopy sync "${VECTORDB_SOURCE_URL}/" "${VECTORDB_DIR}" --recursive=true --delete-destination=true
             printf '%s' "${VECTORDB_SOURCE_URL}" > "${VECTORDB_MARKER}"
-            echo "Vector database download completed!"
+            echo "Vector database sync completed!"
         fi
     fi
 

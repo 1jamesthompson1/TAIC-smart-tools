@@ -111,7 +111,7 @@ def main():
 
     azcopy_cmd = [
         "azcopy",
-        "copy",
+        "sync",
         blob_url,
         args.local_dir,
         "--recursive",
@@ -119,9 +119,9 @@ def main():
         args.log_level,
     ]
 
-    logger.debug("Starting azcopy download...")
+    logger.debug("Starting azcopy sync...")
     run_command(azcopy_cmd, capture_output=False)
-    logger.debug("Download completed.")
+    logger.debug("Sync completed.")
 
 
 if __name__ == "__main__":
