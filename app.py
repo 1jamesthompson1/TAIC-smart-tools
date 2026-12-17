@@ -15,6 +15,7 @@ import os
 import subprocess  # noqa: S404
 import sys
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,8 +88,10 @@ _log = logging.getLogger(__name__)
 # authentication and its session lifetime are managed by App Service Easy Auth.
 SESSION_MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 
-FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
+PROJECT_ROOT = Path(__file__).resolve().parent
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 SPA_INDEX = FRONTEND_DIST / "index.html"
+DOCS_SITE = PROJECT_ROOT / "site"
 
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
@@ -219,12 +222,13 @@ def validate_runtime_config() -> None:
 
 def build_docs_if_missing() -> None:
     """Build the documentation site when it has not been generated yet."""
-    if (Path("site") / "index.html").is_file():
+    if (DOCS_SITE / "index.html").is_file():
         return
     _log.info("Building documentation site")
     try:
         subprocess.run(
             [sys.executable, "-m", "zensical", "build"],
+            cwd=PROJECT_ROOT,
             check=False,
             timeout=120,
         )
@@ -271,33 +275,55 @@ def _initialize_services() -> AppServices:  # noqa: PLR0914
         "knowledgesearchlogs",
     )
 
-    knowledgesearchlogs = _startup_retry(
-        "create knowledge-search table",
-        lambda: client.create_table_if_not_exists(
-            table_name=knowledgesearchlogs_table_name,
-        ),
-    )
-    chatlogs = _startup_retry(
-        "create conversation metadata table",
-        lambda: client.create_table_if_not_exists(
-            table_name=conversation_metadata_table_name,
-        ),
-    )
+    # Table creation, container setup, and opening the vector database are
+    # independent. Run them in parallel so startup latency is bounded by the
+    # slowest dependency rather than their sum.
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="startup") as executor:
+        knowledgesearchlogs_future = executor.submit(
+            _startup_retry,
+            "create knowledge-search table",
+            lambda: client.create_table_if_not_exists(
+                table_name=knowledgesearchlogs_table_name,
+            ),
+        )
+        chatlogs_future = executor.submit(
+            _startup_retry,
+            "create conversation metadata table",
+            lambda: client.create_table_if_not_exists(
+                table_name=conversation_metadata_table_name,
+            ),
+        )
+        conversation_blob_store_future = executor.submit(
+            _startup_retry,
+            "initialize conversation blob storage",
+            lambda: storage.ConversationBlobStore(
+                blob_target,
+                conversation_container_name,
+            ),
+        )
+        knowledge_search_blob_store_future = executor.submit(
+            _startup_retry,
+            "initialize knowledge-search blob storage",
+            lambda: storage.KnowledgeSearchBlobStore(
+                blob_target,
+                knowledge_search_container_name,
+            ),
+        )
+        searching_future = executor.submit(
+            _startup_retry,
+            "open vector database",
+            lambda: searching.Searcher(
+                db_uri=os.getenv("VECTORDB_PATH"),
+                table_name=os.getenv("VECTORDB_TABLE_NAME"),
+            ),
+        )
 
-    conversation_blob_store = _startup_retry(
-        "initialize conversation blob storage",
-        lambda: storage.ConversationBlobStore(
-            blob_target,
-            conversation_container_name,
-        ),
-    )
-    knowledge_search_blob_store = _startup_retry(
-        "initialize knowledge-search blob storage",
-        lambda: storage.KnowledgeSearchBlobStore(
-            blob_target,
-            knowledge_search_container_name,
-        ),
-    )
+        knowledgesearchlogs = knowledgesearchlogs_future.result()
+        chatlogs = chatlogs_future.result()
+        conversation_blob_store = conversation_blob_store_future.result()
+        knowledge_search_blob_store = knowledge_search_blob_store_future.result()
+        searching_instance = searching_future.result()
+
     conversation_store = storage.ConversationMetadataStore(
         chatlogs,
         conversation_blob_store,
@@ -308,13 +334,6 @@ def _initialize_services() -> AppServices:  # noqa: PLR0914
     )
     _log.info("All storage systems initialized")
 
-    searching_instance = _startup_retry(
-        "open vector database",
-        lambda: searching.Searcher(
-            db_uri=os.getenv("VECTORDB_PATH"),
-            table_name=os.getenv("VECTORDB_TABLE_NAME"),
-        ),
-    )
     assistant_instance = assistant.Assistant(
         openai_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
         model=os.getenv("OPENAI_MODEL"),
@@ -432,11 +451,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         None: Control while the application is serving.
     """
     build_docs_if_missing()
-    site_path = Path("site")
-    site_path.mkdir(exist_ok=True)
+    DOCS_SITE.mkdir(exist_ok=True)
     app.mount(
         "/documentation",
-        StaticFiles(directory=site_path, html=True),
+        StaticFiles(directory=DOCS_SITE, html=True),
         name="documentation",
     )
 

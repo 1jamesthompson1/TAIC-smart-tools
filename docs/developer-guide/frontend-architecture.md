@@ -34,8 +34,9 @@ container.
 
 `/tools` is a legacy bookmark URL kept as a redirect to `/chat`. Old `/login`,
 `/logout`, and `/login-page` bookmarks fall through to the SPA shell; the SPA
-then sends unauthenticated users to `/.auth/login/aad` and uses `/.auth/logout`
-for sign-out.
+then sends unauthenticated users to `/.auth/login/aad` and signs out through
+`/.auth/logout`, redirecting to `/.auth/login/aad?prompt=login` so the next
+visit requires credentials again rather than reusing Entra SSO.
 
 ## Chat and AG-UI
 

@@ -17,6 +17,9 @@ import type { AppSession } from "../types";
 
 const GITHUB_URL = "https://github.com/1jamesthompson1/TAIC-smart-tools";
 const CONTACT_EMAIL = "software@taic.org.nz";
+const LOGOUT_URL = `/.auth/logout?post_logout_redirect_uri=${encodeURIComponent(
+  "/.auth/login/aad?prompt=login&post_login_redirect_uri=/",
+)}`;
 
 /** Render the application chrome around a route's content. */
 export function Layout({
@@ -50,7 +53,7 @@ export function Layout({
         </nav>
         <div className="who">
           <span title={session.username}>{session.display_name}</span>
-          <a href="/.auth/logout?post_logout_redirect_uri=/">
+          <a href={LOGOUT_URL}>
             <LogOut size={14} /> Log out
           </a>
         </div>

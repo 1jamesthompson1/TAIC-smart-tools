@@ -10,6 +10,18 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 # Install the project into `/app`
 WORKDIR /app
 
+# Install runtime tools before copying application source so source changes do
+# not invalidate this layer. curl is used by the healthcheck; azcopy downloads
+# the vector database at startup.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && curl -fsSL -o /tmp/packages-microsoft-prod.deb https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb \
+    && dpkg -i /tmp/packages-microsoft-prod.deb \
+    && rm /tmp/packages-microsoft-prod.deb \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends azcopy \
+    && rm -rf /var/lib/apt/lists/*
+
 # Enable bytecode compilation
 ENV UV_COMPILE_BYTECODE=1
 
@@ -26,64 +38,45 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     uv sync --locked --no-install-project --no-dev
 
-# Then, add the rest of the project source code and install it
-# Installing separately from its dependencies allows optimal layer caching
-COPY . /app
-
-# fail the build if .env or .git is present, but fail the build
-# rather than silently bake credentials or VCS history into the image.
-RUN test ! -e /app/.env && test ! -e /app/.git
-
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev
-
 # Place executables in the environment at the front of the path
 ENV PATH="/app/.venv/bin:$PATH"
 
+# Copy only runtime files. The project has `tool.uv.package = false`, so the
+# environment installed above does not need a second `uv sync` after this copy.
+COPY app.py mkdocs.yml pyproject.toml README.md startup.sh ./
+COPY backend ./backend
+COPY docs ./docs
+COPY skills ./skills
+
+# Fail the build if credentials or VCS history somehow enter the image.
+RUN test ! -e /app/.env && test ! -e /app/.git
+
 # Build documentation site
-RUN uv run zensical build
+RUN zensical build
 
 # The SPA is built in the Node stage and served by FastAPI.
 COPY --from=frontend /frontend/dist /app/frontend/dist
 
-# Install necessary packages for Azure CLI and runtime dependencies
-RUN apt-get update && apt-get install -y \
-    curl \
-    gnupg \
-    apt-transport-https \
-    ca-certificates \
-    lsb-release \
-    && rm -rf /var/lib/apt/lists/*
-
-# Download and install the Microsoft package repository for azcopy
-RUN curl -sSL -O https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb && \
-    dpkg -i packages-microsoft-prod.deb && \
-    rm packages-microsoft-prod.deb && \
-    apt-get update
-
-# Install azcopy
-RUN apt-get install -y azcopy && rm -rf /var/lib/apt/lists/*
-
-# Copy and make startup scripts executable
-COPY startup.sh /app/startup.sh
-RUN chmod +x /app/startup.sh
-
 # Run the application as a non-root user. The vector DB download at startup
 # writes to /app/vectordb, so that directory must be owned by the app user.
-RUN useradd --create-home --uid 10001 appuser \
+RUN chmod +x /app/startup.sh \
+    && useradd --create-home --uid 10001 appuser \
     && mkdir -p /app/vectordb \
     && chown -R appuser:appuser /app
 USER appuser
 
 # Set the port for the application
 ENV PORT=8080
+# Keep the default consistent with startup.sh so the downloaded database path
+# matches the path the application opens.
+ENV VECTORDB_PATH=vectordb
 
 # Expose the port that the app runs on
 EXPOSE ${PORT}
 
 # Let orchestrators detect a hung process. The start period allows time for the
 # vector database download and documentation/startup checks.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
 
 # Reset the entrypoint, don't invoke `uv`

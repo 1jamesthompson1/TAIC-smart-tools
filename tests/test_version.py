@@ -135,6 +135,33 @@ class TestEnvironmentClassification:
         with patch.dict(os.environ, {"APP_ENV": "  BETA  "}, clear=True):
             assert version_module.get_environment() == "beta"
 
+    @staticmethod
+    def test_azure_hosting_forces_production_safeguards():
+        """Azure hosting is production-like even with a local APP_ENV."""
+        with patch.dict(
+            os.environ,
+            {"APP_ENV": "local", "WEBSITE_SITE_NAME": "taic-app"},
+            clear=True,
+        ):
+            assert version_module.is_production() is True
+            assert version_module.is_local_environment() is False
+
+    @staticmethod
+    def test_no_logs_is_ignored_in_production():
+        """NO_LOGS cannot disable persistence in production-like runs."""
+        with patch.dict(
+            os.environ,
+            {"APP_ENV": "production", "NO_LOGS": "true"},
+            clear=True,
+        ):
+            assert version_module.logs_disabled() is False
+        with patch.dict(
+            os.environ,
+            {"APP_ENV": "local", "NO_LOGS": "true"},
+            clear=True,
+        ):
+            assert version_module.logs_disabled() is True
+
 
 class TestValidateEnvironment:
     """Tests for strict startup environment validation."""

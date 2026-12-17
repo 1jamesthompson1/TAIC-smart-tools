@@ -1,15 +1,19 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # ----------------------------------------------------------------------
 # FOR PRODUCTION DEPLOYMENT ONLY
 # ----------------------------------------------------------------------
 # For development, use 'uv run working_files/dev.py' to start the app with auto-reload and docs rebuilding.
+#
+# Container entrypoint. Downloads the LanceDB vector database from Azure
+# Blob Storage using the app's managed identity when VECTORDB_PATH is local,
+# then starts uvicorn. Set VECTORDB_PATH to a remote URI (for example
+# az://vectordb/prod) to skip the download and let LanceDB read it directly.
 
-# This script downloads the vectordb using azcopy and then starts the application
+set -Eeuo pipefail
 
-
-
-set -e  # Exit on any error
+APP_DIR="${APP_DIR:-/app}"
+cd "${APP_DIR}"
 
 AZCOPY_ATTEMPTS="${AZCOPY_ATTEMPTS:-3}"
 AZCOPY_RETRY_SECONDS="${AZCOPY_RETRY_SECONDS:-5}"
@@ -18,55 +22,89 @@ run_with_retries() {
     local description="$1"
     shift
     local attempt=1
+    local delay
     while true; do
         if "$@"; then
             return 0
         fi
-        if [ "${attempt}" -ge "${AZCOPY_ATTEMPTS}" ]; then
-            echo "${description} failed after ${AZCOPY_ATTEMPTS} attempt(s)"
+        if (( attempt >= AZCOPY_ATTEMPTS )); then
+            echo "${description} failed after ${AZCOPY_ATTEMPTS} attempt(s)" >&2
             return 1
         fi
-        local delay=$((attempt * AZCOPY_RETRY_SECONDS))
-        echo "${description} failed (attempt ${attempt}/${AZCOPY_ATTEMPTS}); retrying in ${delay}s..."
+        delay=$((attempt * AZCOPY_RETRY_SECONDS))
+        echo "${description} failed (attempt ${attempt}/${AZCOPY_ATTEMPTS}); retrying in ${delay}s..." >&2
         sleep "${delay}"
         attempt=$((attempt + 1))
     done
 }
 
-VERSION=$(grep -m1 '^version = ' pyproject.toml | sed 's/version = "\(.*\)"/\1/')
+VERSION=$(awk -F'"' '/^version = / { print $2; exit }' pyproject.toml)
 echo "TAIC Smart Assistant version ${VERSION}"
 
-# A completion marker distinguishes a finished download from a partial one.
-VECTORDB_DIR="/app/vectordb"
-VECTORDB_MARKER="${VECTORDB_DIR}/.download-complete"
-if [ -f "${VECTORDB_MARKER}" ] && [ -d "${VECTORDB_DIR}/all_document_types.lance" ]; then
-    echo "Vector database already exists, skipping download..."
+export VECTORDB_PATH="${VECTORDB_PATH:-vectordb}"
+
+if [[ "${VECTORDB_PATH}" == *://* ]]; then
+    echo "Using remote vector database at ${VECTORDB_PATH}; skipping local download."
 else
-    echo "Vector database not found or incomplete, downloading..."
+    case "${VECTORDB_PATH}" in
+        /*) VECTORDB_DIR="${VECTORDB_PATH}" ;;
+        *) VECTORDB_DIR="${APP_DIR}/${VECTORDB_PATH}" ;;
+    esac
 
-    # Microsoft Entra / managed identity only: no SAS token or account key.
-    # AZURE_CLIENT_ID selects a user-assigned identity (for example the
-    # dev/beta test identity). Without it, azcopy uses the system-assigned one.
-    echo "Downloading vector database using managed identity..."
-    if [ -n "${AZURE_CLIENT_ID:-}" ]; then
-        run_with_retries "azcopy login" azcopy login --identity --identity-client-id "${AZURE_CLIENT_ID}"
-    else
-        run_with_retries "azcopy login" azcopy login --identity
+    if [[ "${VECTORDB_DIR}" == "/" || "${VECTORDB_DIR}" == "${APP_DIR}" ]]; then
+        echo "Refusing to use unsafe VECTORDB_PATH=${VECTORDB_PATH}" >&2
+        exit 1
     fi
-    ACCOUNT_NAME="${AZURE_STORAGE_ACCOUNT_NAME:-taicdocumentsearcherdata}"
-    # VECTORDB_DOWNLOAD_PATH may include the container name, e.g.
-    # "vectordb/archive/2026-07-25_17-50-08_prod". Default to the live prod prefix.
-    VECTORDB_SOURCE="${VECTORDB_DOWNLOAD_PATH:-vectordb/prod}"
-    VECTORDB_SOURCE="${VECTORDB_SOURCE#/}"
-    VECTORDB_SOURCE="${VECTORDB_SOURCE#vectordb/}"
-    run_with_retries "azcopy copy" azcopy cp "https://${ACCOUNT_NAME}.blob.core.windows.net/vectordb/${VECTORDB_SOURCE}/*" "${VECTORDB_DIR}" --recursive --overwrite=true
 
-    touch "${VECTORDB_MARKER}"
-    echo "Vector database download completed!"
+    if [[ "${VECTORDB_SKIP_DOWNLOAD:-false}" =~ ^([Tt][Rr][Uu][Ee]|1|[Yy][Ee][Ss])$ ]]; then
+        if [[ ! -d "${VECTORDB_DIR}/all_document_types.lance" ]]; then
+            echo "Preloaded vector database not found at ${VECTORDB_DIR}" >&2
+            exit 1
+        fi
+        echo "Using preloaded vector database at ${VECTORDB_DIR}; skipping download."
+    else
+        ACCOUNT_NAME="${AZURE_STORAGE_ACCOUNT_NAME:-taicdocumentsearcherdata}"
+        # VECTORDB_DOWNLOAD_PATH may include the container name, e.g.
+        # "vectordb/archive/2026-07-25_17-50-08_prod". Default to the live prod prefix.
+        VECTORDB_SOURCE="${VECTORDB_DOWNLOAD_PATH:-vectordb/prod}"
+        VECTORDB_SOURCE="${VECTORDB_SOURCE#/}"
+        VECTORDB_SOURCE="${VECTORDB_SOURCE#vectordb/}"
+        VECTORDB_SOURCE_URL="https://${ACCOUNT_NAME}.blob.core.windows.net/vectordb/${VECTORDB_SOURCE}"
+
+        # A completion marker holding the source URL distinguishes a finished
+        # download from a partial one and invalidates stale data if the configured
+        # source path changes.
+        VECTORDB_MARKER="${VECTORDB_DIR}/.download-complete"
+        if [[ -f "${VECTORDB_MARKER}" ]] \
+            && [[ "$(cat "${VECTORDB_MARKER}")" == "${VECTORDB_SOURCE_URL}" ]] \
+            && [[ -d "${VECTORDB_DIR}/all_document_types.lance" ]]; then
+            echo "Vector database already exists at ${VECTORDB_DIR}, skipping download..."
+        else
+            if [[ "${VECTORDB_DIR}" != "${APP_DIR}/"* ]]; then
+                echo "Refusing to replace vector database outside ${APP_DIR}: ${VECTORDB_DIR}. Set VECTORDB_SKIP_DOWNLOAD=true for a mounted share." >&2
+                exit 1
+            fi
+            echo "Vector database not found or incomplete, downloading from ${VECTORDB_SOURCE_URL}..."
+            rm -rf "${VECTORDB_DIR}"
+            mkdir -p "${VECTORDB_DIR}"
+
+            # Microsoft Entra / managed identity only: no SAS token or account key.
+            # Auto-login avoids a separate "azcopy login" process and keeps the
+            # token in memory instead of an on-disk credential store.
+            export AZCOPY_AUTO_LOGIN_TYPE=MSI
+            if [[ -n "${AZURE_CLIENT_ID:-}" ]]; then
+                export AZCOPY_MSI_CLIENT_ID="${AZURE_CLIENT_ID}"
+            fi
+
+            run_with_retries "azcopy copy" azcopy cp "${VECTORDB_SOURCE_URL}/*" "${VECTORDB_DIR}" --recursive --overwrite=true
+            printf '%s' "${VECTORDB_SOURCE_URL}" > "${VECTORDB_MARKER}"
+            echo "Vector database download completed!"
+        fi
+    fi
 fi
 
+PORT="${PORT:-8080}"
 echo "Starting the application on port '${PORT}'..."
-
 
 # Start the FastAPI application. Only trust forwarded headers from the known
 # ingress/proxy; set FORWARDED_ALLOW_IPS when that address is not loopback.

@@ -399,7 +399,7 @@ class Assistant:
             id=self.agent_id,
             instructions=instructions
             or AssistantPrompts.system_prompt(
-                rows=self.searcher.all_document_types_table.count_rows(),
+                rows=self.searcher.row_count,
                 last_updated=self.searcher.last_updated,
             ),
             tools=self.tools,

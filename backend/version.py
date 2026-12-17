@@ -5,25 +5,15 @@ Reads version from pyproject.toml and provides compatibility checking.
 
 import os
 import re
+from functools import cache
 from pathlib import Path
 
-VALID_ENVIRONMENTS = frozenset(
-    {
-        "local",
-        "test",
-        "testing",
-        "ci",
-        "dev",
-        "beta",
-        "staging",
-        "production",
-    },
-)
-
-# Only local/test runs may disable production safeguards. Every deployed
-# environment (dev, beta, staging, production) uses secure cookies, requires a
-# session secret, and refuses NO_LOGIN/NO_LOGS.
+# Only local/test runs may use NO_LOGIN/NO_LOGS or disable secure cookies.
+# Every deployed environment (dev, beta, staging, production) uses production
+# safeguards, and Azure hosting always does regardless of APP_ENV.
 NON_PRODUCTION_ENVIRONMENTS = frozenset({"local", "test", "testing", "ci"})
+DEPLOYED_ENVIRONMENTS = frozenset({"dev", "beta", "staging", "production"})
+VALID_ENVIRONMENTS = NON_PRODUCTION_ENVIRONMENTS | DEPLOYED_ENVIRONMENTS
 
 _AZURE_HOSTED_ENV_VARS = (
     "WEBSITE_SITE_NAME",
@@ -32,8 +22,6 @@ _AZURE_HOSTED_ENV_VARS = (
     "CONTAINER_APP_NAME",
     "CONTAINER_APP_REVISION",
 )
-
-_DEFAULT_ENVIRONMENT = "production"
 
 
 def get_declared_environment() -> str | None:
@@ -44,10 +32,8 @@ def get_declared_environment() -> str | None:
     Returns:
         str | None: Lower-case ``APP_ENV`` value, or None when unset.
     """
-    value = os.getenv("APP_ENV")
-    if value and value.strip():
-        return value.strip().lower()
-    return None
+    value = os.getenv("APP_ENV", "").strip().lower()
+    return value or None
 
 
 def get_environment() -> str:
@@ -60,7 +46,7 @@ def get_environment() -> str:
     Returns:
         str: Environment name.
     """
-    return get_declared_environment() or _DEFAULT_ENVIRONMENT
+    return get_declared_environment() or "production"
 
 
 def is_production() -> bool:
@@ -68,12 +54,15 @@ def is_production() -> bool:
 
     Only ``local``, ``test``, ``testing``, and ``ci`` are non-production.
     ``dev``, ``beta``, ``staging``, ``production``, and unknown values all
-    enforce production safeguards.
+    enforce production safeguards. Azure hosting always enforces them even if
+    APP_ENV is accidentally set to a non-production value.
 
     Returns:
-        bool: True for production-like deployments.
+        bool: True for production-like deployments or Azure-hosted runs.
     """
-    return get_environment() not in NON_PRODUCTION_ENVIRONMENTS
+    return (
+        get_environment() not in NON_PRODUCTION_ENVIRONMENTS or is_azure_hosted()
+    )
 
 
 def is_azure_hosted() -> bool:
@@ -126,21 +115,28 @@ def validate_environment() -> str:
 def logs_disabled() -> bool:
     """Return whether NO_LOGS has disabled conversation/search persistence.
 
+    ``NO_LOGS`` is ignored in production-like or Azure-hosted runs as a
+    defense-in-depth measure alongside startup validation.
+
     Returns:
-        bool: True when NO_LOGS is set to a truthy value.
+        bool: True when NO_LOGS is true outside production.
     """
-    return os.getenv("NO_LOGS", "false").strip().lower() == "true"
+    return (
+        os.getenv("NO_LOGS", "false").strip().lower() == "true"
+        and not is_production()
+    )
 
 
 def is_local_environment() -> bool:
-    """Return whether the app is running with ``APP_ENV=local``.
+    """Return whether the app is running locally with ``APP_ENV=local``.
 
     Returns:
-        bool: True only for the local development environment.
+        bool: True only for local development, never on Azure hosting.
     """
-    return get_environment() == "local"
+    return get_environment() == "local" and not is_azure_hosted()
 
 
+@cache
 def get_current_version() -> str:
     """Get current version from pyproject.toml.
 
@@ -148,41 +144,39 @@ def get_current_version() -> str:
         The current version string from pyproject.toml, or a default if missing.
     """
     pyproject_path = Path(__file__).parent.parent / "pyproject.toml"
+    version_match = re.search(
+        r'version\s*=\s*"([^"]+)"',
+        pyproject_path.read_text(encoding="utf-8"),
+    )
+    return version_match.group(1) if version_match else "0.1.0"
 
-    with pyproject_path.open() as f:
-        content = f.read()
 
-    version_match = re.search(r'version\s*=\s*"([^"]+)"', content)
-    if version_match:
-        return version_match.group(1)
-    return "0.1.0"
+def _git_identity() -> tuple[str, str]:
+    """Return the configured git branch and commit, if available."""
+    branch = os.getenv("GIT_BRANCH") or ""
+    commit = os.getenv("GIT_COMMIT") or os.getenv("COMMIT_HASH") or ""
+    return branch, commit
 
 
 def get_display_version() -> str:
     """Get the user-facing version string.
 
     Staging and production show the plain semver from pyproject.toml.
-    Dev and beta slots show just the branch name and commit hash so each
-    test deployment is uniquely identifiable.
-
-    The suffix is driven purely by environment variables set on the slot, so
-    this defaults to a clean production version and can never show a dev
-    label in production unless the slot settings explicitly say otherwise.
+    Dev and beta slots show the branch name and commit hash so each test
+    deployment is uniquely identifiable. Local runs use ``local`` plus any
+    available git metadata.
 
     Returns:
         The version string to display to users.
     """
-    slot = get_environment()
-    if slot == "local":
-        branch = os.getenv("GIT_BRANCH") or ""
-        commit = os.getenv("GIT_COMMIT") or os.getenv("COMMIT_HASH") or ""
+    environment = get_environment()
+    branch, commit = _git_identity()
+    if environment == "local":
         if branch and commit:
             return f"local-{branch}-{commit[:8]}"
         if branch:
             return f"local-{branch}"
         return "local"
-    if slot not in {"dev", "beta"}:
-        return get_current_version()
-    branch = os.getenv("GIT_BRANCH") or "unknown"
-    commit = os.getenv("GIT_COMMIT") or os.getenv("COMMIT_HASH") or "unknown"
-    return f"{branch}-{commit[:8]}"
+    if environment in {"dev", "beta"}:
+        return f"{branch or 'unknown'}-{commit[:8] if commit else 'unknown'}"
+    return get_current_version()
