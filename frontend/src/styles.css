@@ -214,9 +214,10 @@ details[open] > summary .chev { transform: rotate(90deg); }
 /* Search */
 .search-form { margin-bottom: 14px; }
 .search-row { display: flex; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
-.search-input-wrap { position: relative; flex: 1; min-width: 220px; }
-.search-icon { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); }
-.search-query { width: 100%; padding-left: 34px; }
+.search-option { align-self: center; white-space: nowrap; }
+.search-input-wrap { position: relative; flex: 1; min-width: 220px; display: flex; align-items: center; }
+.search-icon { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+.search-input-wrap .search-query { width: 100%; padding-left: 34px; }
 .filters-panel { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; background: #f8fafc; }
 .filters-panel > summary { cursor: pointer; font-weight: 600; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .filters-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-top: 10px; }

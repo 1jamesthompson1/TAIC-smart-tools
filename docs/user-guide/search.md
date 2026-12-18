@@ -7,8 +7,9 @@ the underlying rows rather than an AI-written answer.
 
 1. Enter a query.
 2. Adjust the filters if needed.
-3. Click **Search**.
-4. Sort the result table, hide columns, or refine the results.
+3. Optionally check **Entire reports** to collapse matching snippets into one row per report, with a **Matched** column showing which document types matched.
+4. Click **Search**.
+5. Sort the result table, hide columns, or refine the results.
 
 ## Query types
 
@@ -25,6 +26,14 @@ Leave the query empty to use filters only.
 - **Agency**: TAIC, ATSB, or TSB.
 - **Year range**: occurrence years.
 - **Transport mode**: aviation, rail, or maritime.
+- **Location**: text match against the standardised location, such as a city
+  or country.
+- **Occurrence type**: occurrence/event type, such as `Derailment` or
+  `Engine failure or malfunction`. Matching ignores case and surrounding
+  whitespace. Pick from the suggestions or enter multiple values separated by
+  commas.
+- **Fatalities min / max**: inclusive bounds on the number of fatalities.
+  Leave either blank for no bound.
 - **Relevance**: the default is `0.2`. Lower it to get more results, or raise it
   for fewer, stronger matches. Small changes such as `0.05` can make a
   noticeable difference.

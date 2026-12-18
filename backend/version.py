@@ -64,9 +64,7 @@ def is_production() -> bool:
     Returns:
         bool: True for production-like deployments or Azure-hosted runs.
     """
-    return (
-        get_environment() not in NON_PRODUCTION_ENVIRONMENTS or is_azure_hosted()
-    )
+    return get_environment() not in NON_PRODUCTION_ENVIRONMENTS or is_azure_hosted()
 
 
 def is_azure_hosted() -> bool:

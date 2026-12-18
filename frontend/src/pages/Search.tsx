@@ -28,6 +28,7 @@ const DOC_REVERSE: Record<string, string> = {
   recommendation: "Safety recommendations",
   section: "Report sections",
   summary: "Report summaries",
+  report: "Report",
 };
 const MODE_REVERSE: Record<string, string> = {
   "0": "Aviation",
@@ -39,6 +40,7 @@ const DOC_SHORT: Record<string, string> = {
   recommendation: "Recommendation",
   section: "Section",
   summary: "Summary",
+  report: "Report",
 };
 
 type ColumnKey =
@@ -48,6 +50,7 @@ type ColumnKey =
   | "mode"
   | "agency"
   | "document_type"
+  | "matched"
   | "relevance"
   | "document"
   | "fatalities"
@@ -68,6 +71,7 @@ const COLUMNS: ColumnDefinition[] = [
   { key: "mode", label: "Mode", defaultVisible: false, width: "9%" },
   { key: "agency", label: "Agency", defaultVisible: false, width: "11%" },
   { key: "document_type", label: "Type", defaultVisible: true, width: "12%" },
+  { key: "matched", label: "Matched", defaultVisible: true, width: "18%" },
   { key: "relevance", label: "Relevance", defaultVisible: false, numeric: true, width: "9%" },
   { key: "document", label: "Document", defaultVisible: true },
   { key: "fatalities", label: "Fatalities", defaultVisible: false, numeric: true, width: "7%" },
@@ -98,6 +102,12 @@ export function SearchPage() {
   const [modes, setModes] = useState<string[]>(["Aviation", "Rail", "Maritime"]);
   const [agencies, setAgencies] = useState<string[]>(["TAIC"]);
   const [relevance, setRelevance] = useState(0.2);
+  const [location, setLocation] = useState("");
+  const [occurrenceType, setOccurrenceType] = useState("");
+  const [fatalitiesMin, setFatalitiesMin] = useState("");
+  const [fatalitiesMax, setFatalitiesMax] = useState("");
+  const [occurrenceTypeOptions, setOccurrenceTypeOptions] = useState<string[]>([]);
+  const [entireReports, setEntireReports] = useState(false);
   const [loading, setLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [error, setError] = useState("");
@@ -127,12 +137,22 @@ export function SearchPage() {
     loadHistory();
   }, [loadHistory]);
 
+  useEffect(() => {
+    appFetch<{ occurrence_types?: string[] }>("/search/options")
+      .then((response) => setOccurrenceTypeOptions(response.occurrence_types || []))
+      .catch((caught) => console.error(caught));
+  }, []);
+
   async function runSearch() {
     setLoading(true);
     setError("");
     setResults([]);
     setMessage("");
     try {
+      const occurrenceTypes = occurrenceType
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean);
       const response = await appFetch<SearchResponse>("/search", {
         method: "POST",
         body: JSON.stringify({
@@ -143,6 +163,11 @@ export function SearchPage() {
           modes,
           agencies,
           relevance,
+          location: location.trim(),
+          occurrence_types: occurrenceTypes,
+          fatalities_min: fatalitiesMin.trim() === "" ? null : Number(fatalitiesMin),
+          fatalities_max: fatalitiesMax.trim() === "" ? null : Number(fatalitiesMax),
+          entire_reports: entireReports,
         }),
       });
       setResults(response.results || []);
@@ -169,9 +194,14 @@ export function SearchPage() {
           agencies?: string[];
           document_type?: string[];
           modes?: string[];
+          location?: string | null;
+          occurrence_type?: string[];
+          fatalities_range?: [number, number] | null;
         };
       }>(`/searches/${encodeURIComponent(id)}`);
-      setResults(response.results || []);
+      const loadedResults = response.results || [];
+      setResults(loadedResults);
+      setEntireReports(loadedResults.some((row) => row.matched !== undefined));
       setMessage(response.message || "");
       setSearchId(id);
       const settings = response.settings || {};
@@ -186,6 +216,23 @@ export function SearchPage() {
       }
       if (Array.isArray(settings.modes)) {
         setModes(settings.modes.map((value) => MODE_REVERSE[value] || value));
+      }
+      setLocation(settings.location || "");
+      setOccurrenceType(
+        Array.isArray(settings.occurrence_type)
+          ? settings.occurrence_type.join(", ")
+          : "",
+      );
+      if (Array.isArray(settings.fatalities_range)) {
+        setFatalitiesMin(String(settings.fatalities_range[0]));
+        setFatalitiesMax(
+          settings.fatalities_range[1] === -1
+            ? ""
+            : String(settings.fatalities_range[1]),
+        );
+      } else {
+        setFatalitiesMin("");
+        setFatalitiesMax("");
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
@@ -244,8 +291,10 @@ export function SearchPage() {
     return rows;
   }, [filtered, sortDirection, sortKey]);
 
-  const visibleColumnDefinitions = COLUMNS.filter((column) =>
-    visibleColumns.includes(column.key),
+  const visibleColumnDefinitions = COLUMNS.filter(
+    (column) =>
+      visibleColumns.includes(column.key) &&
+      (column.key !== "matched" || entireReports),
   );
 
   function toggleColumn(key: ColumnKey) {
@@ -293,10 +342,15 @@ export function SearchPage() {
 
   function renderCell(row: SearchResultRow, key: ColumnKey) {
     const value = row[key];
-    if (key === "agency_id") {
+    if (key === "report_id" || key === "agency_id") {
       const label = text(String(value || ""));
       return row.url ? (
-        <a href={String(row.url)} target="_blank" rel="noreferrer">
+        <a
+          href={String(row.url)}
+          target="_blank"
+          rel="noreferrer"
+          title="Open report on agency website"
+        >
           {label}
         </a>
       ) : (
@@ -383,6 +437,7 @@ export function SearchPage() {
             <div className="search-input-wrap">
               <Search size={16} className="search-icon" aria-hidden="true" />
               <input
+                type="text"
                 className="search-query"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
@@ -393,6 +448,17 @@ export function SearchPage() {
               {loading ? <Spinner size={14} /> : <Search size={14} />}
               {loading ? "Searching…" : "Search"}
             </button>
+            <label
+              className="check search-option"
+              title="Group matching snippets into one row per report. A report matches if any of its snippets matches."
+            >
+              <input
+                type="checkbox"
+                checked={entireReports}
+                onChange={(event) => setEntireReports(event.target.checked)}
+              />
+              Entire reports
+            </label>
             {searchId && (
               <button type="button" className="secondary" onClick={exportXlsx}>
                 <Download size={14} /> Download XLSX
@@ -434,6 +500,53 @@ export function SearchPage() {
                   step={0.01}
                   value={relevance}
                   onChange={(event) => setRelevance(Number(event.target.value))}
+                />
+              </label>
+              <label className="field">
+                <span>Location</span>
+                <input
+                  type="text"
+                  value={location}
+                  onChange={(event) => setLocation(event.target.value)}
+                  placeholder="e.g. Wellington or New Zealand"
+                />
+              </label>
+              <label className="field">
+                <span>Occurrence type</span>
+                <input
+                  type="text"
+                  list="occurrence-type-options"
+                  value={occurrenceType}
+                  onChange={(event) => setOccurrenceType(event.target.value)}
+                  placeholder="e.g. Derailment"
+                  title="Pick an occurrence type or enter comma-separated values"
+                />
+                <datalist id="occurrence-type-options">
+                  {occurrenceTypeOptions.map((value) => (
+                    <option key={value} value={value} />
+                  ))}
+                </datalist>
+              </label>
+              <label className="field">
+                <span>Fatalities min</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={fatalitiesMin}
+                  onChange={(event) => setFatalitiesMin(event.target.value)}
+                  placeholder="Any"
+                />
+              </label>
+              <label className="field">
+                <span>Fatalities max</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={fatalitiesMax}
+                  onChange={(event) => setFatalitiesMax(event.target.value)}
+                  placeholder="Any"
                 />
               </label>
               <fieldset className="field">
@@ -526,7 +639,9 @@ export function SearchPage() {
                           Reset
                         </button>
                       </div>
-                      {COLUMNS.map((column) => (
+                      {COLUMNS.filter(
+                        (column) => column.key !== "matched" || entireReports,
+                      ).map((column) => (
                         <label key={column.key} className="check">
                           <input
                             type="checkbox"

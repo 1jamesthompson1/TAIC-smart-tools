@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(__dirname, "..", "dist");
 const port = Number(process.env.PORT || 4173);
-const state = { aborted: false, requests: [], resets: 0 };
+const state = { aborted: false, requests: [], searchRequests: [], resets: 0 };
 
 const session = {
   username: "e2e@example.com",
@@ -120,13 +120,27 @@ const server = http.createServer(async (req, res) => {
     json(res, 200, state);
     return;
   }
+  if (url.pathname === "/api/search/options") {
+    json(res, 200, {
+      occurrence_types: ["engine failure", "signal failure", "collision"],
+    });
+    return;
+  }
   if (url.pathname === "/api/search" && req.method === "POST") {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    try {
+      state.searchRequests.push(JSON.parse(raw || "{}"));
+    } catch {
+      state.searchRequests.push({});
+    }
     json(res, 200, {
       search_id: "e2e-search",
       results: [
         {
           agency_id: "AO-2024-001",
           report_id: "TAIC_a_2024_001",
+          url: "https://www.taic.org.nz/inquiry/ao-2024-001",
           year: 2024,
           mode: "aviation",
           agency: "TAIC",

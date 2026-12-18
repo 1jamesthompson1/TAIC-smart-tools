@@ -186,6 +186,7 @@ def mock_searcher(use_real_services):
             {"total_results": 10, "relevant_results": 5},
             {},
         )
+        mock_searcher.get_occurrence_types.return_value = ["Collision", "Derailment"]
         yield mock_searcher
 
 

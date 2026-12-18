@@ -1,13 +1,18 @@
 """Tests for the Searching module."""
 
+import json
 import os
 import time
 
 import lancedb
 import pandas as pd
 import pytest
+from fastapi.encoders import jsonable_encoder
 
 from backend.searching import Searcher, SearchParams
+from backend.web_api import group_report_results, search_result_records
+
+DOCUMENT_SNIPPET_LIMIT = 2000
 
 
 class TestSearching:
@@ -223,6 +228,93 @@ class TestSearching:
         assert isinstance(info, dict)
 
 
+class TestSearchResultSerialization:
+    """Regression tests for JSON-safe search result rows."""
+
+    @staticmethod
+    def test_missing_and_non_finite_values_become_none():
+        """NaN/NaT/inf values must not fail response JSON serialization."""
+        results = pd.DataFrame(
+            [
+                {
+                    "relevance": float("nan"),
+                    "fatalities": float("nan"),
+                    "injuries": float("inf"),
+                    "occurrence_date": pd.NaT,
+                    "document": "a" * 2500,
+                },
+                {
+                    "relevance": 0.5,
+                    "fatalities": 0.0,
+                    "injuries": 1.0,
+                    "occurrence_date": pd.Timestamp("2024-01-02"),
+                    "document": "short",
+                },
+            ],
+        )
+
+        records = search_result_records(results)
+
+        assert records[0]["relevance"] is None
+        assert records[0]["fatalities"] is None
+        assert records[0]["injuries"] is None
+        assert records[0]["occurrence_date"] is None
+        assert len(records[0]["document"]) == DOCUMENT_SNIPPET_LIMIT
+        assert records[1]["relevance"] == pytest.approx(0.5)
+        assert records[1]["document"] == "short"
+        json.dumps(jsonable_encoder(records), allow_nan=False)
+
+    @staticmethod
+    def test_group_report_results_returns_one_row_per_report():
+        """Matching snippets collapse into report rows with matched types/counts."""
+        results = pd.DataFrame(
+            [
+                {
+                    "report_id": "R1",
+                    "agency_id": "A1",
+                    "document_id": "R1-sec-1",
+                    "document_type": "section",
+                    "document": "Best section match",
+                    "relevance": 0.9,
+                },
+                {
+                    "report_id": "R1",
+                    "agency_id": "A1",
+                    "document_id": "R1-si-1",
+                    "document_type": "safety_issue",
+                    "document": "Other match",
+                    "relevance": 0.7,
+                },
+                {
+                    "report_id": "R1",
+                    "agency_id": "A1",
+                    "document_id": "R1-si-2",
+                    "document_type": "safety_issue",
+                    "document": "Another match",
+                    "relevance": 0.8,
+                },
+                {
+                    "report_id": "R2",
+                    "agency_id": "A2",
+                    "document_id": "R2-rec-1",
+                    "document_type": "recommendation",
+                    "document": "Second report match",
+                    "relevance": 0.6,
+                },
+            ],
+        )
+
+        grouped = group_report_results(results)
+
+        assert grouped["report_id"].tolist() == ["R1", "R2"]
+        assert grouped.loc[0, "relevance"] == pytest.approx(0.9)
+        assert grouped.loc[0, "matched"] == "Safety issue (2), Section (1)"
+        assert grouped.loc[0, "document_type"] == "report"
+        assert grouped.loc[0, "document"] == "Best section match"
+        assert "document_id" not in grouped.columns
+        assert grouped.loc[1, "matched"] == "Recommendation (1)"
+
+
 class TestWhereStatement:
     """Regression tests for LanceDB WHERE clause generation."""
 
@@ -295,7 +387,17 @@ class TestWhereStatement:
     def test_single_quotes_in_values_are_escaped(self, tmp_path):
         """Values containing apostrophes remain valid SQL literals."""
         where = self._build_where(occurrence_type=["pilot's error"])
-        assert "occurrence_type = 'pilot''s error'" in where
+        assert "lower(trim(occurrence_type)) in ('pilot''s error')" in where
+
+        table = self._make_table(tmp_path)
+        results = table.search(None).where(where, prefilter=True).limit(10).to_pandas()
+
+        assert results["occurrence_type"].tolist() == ["pilot's error"]
+
+    def test_occurrence_type_filter_is_case_and_whitespace_insensitive(self, tmp_path):
+        """Occurrence type variants differing only by case/space still match."""
+        where = self._build_where(occurrence_type=["  PILOT'S ERROR "])
+        assert "lower(trim(occurrence_type)) in ('pilot''s error')" in where
 
         table = self._make_table(tmp_path)
         results = table.search(None).where(where, prefilter=True).limit(10).to_pandas()
@@ -330,3 +432,27 @@ class TestWhereStatement:
             metadata_filter="aircraft.type=jet' OR '1'='1",
         )
         assert "jet'' OR ''1''=''1" in where
+
+    @staticmethod
+    def test_occurrence_type_options_are_sorted_and_cached(tmp_path):
+        """UI options dedupe case/whitespace variants and pick a canonical label."""
+        table = lancedb.connect(tmp_path / "occurrence-test").create_table(
+            "documents",
+            data=[
+                {"occurrence_type": "Collision with terrain"},
+                {"occurrence_type": "Collision with Terrain"},
+                {"occurrence_type": "Collision With Terrain"},
+                {"occurrence_type": " Collision with terrain "},
+                {"occurrence_type": "Derailment"},
+                {"occurrence_type": "derailment"},
+            ],
+        )
+        searcher = object.__new__(Searcher)
+        searcher.all_document_types_table = table
+        searcher.row_count = 6
+        searcher._occurrence_types = None  # noqa: SLF001
+
+        assert searcher.get_occurrence_types() == [
+            "Collision with terrain",
+            "Derailment",
+        ]

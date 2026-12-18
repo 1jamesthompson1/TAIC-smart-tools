@@ -81,13 +81,33 @@ test("steering sends a new message while the agent is running", async ({ page, r
 });
 
 
-test("knowledge search renders results and summary cards", async ({ page }) => {
+test("knowledge search renders results and summary cards", async ({ page, request }) => {
   await page.goto("/search");
   await page.locator(".search-query").fill("engine failure");
+  await page.getByLabel("Location").fill("Wellington");
+  await page.getByLabel("Occurrence type").fill("engine failure");
+  await page.getByLabel("Fatalities min").fill("1");
+  await page.getByLabel("Fatalities max").fill("3");
+  await page.getByLabel("Entire reports").check();
   await page.getByRole("button", { name: /^search$/i }).click();
 
   await expect(page.locator(".results-table")).toContainText("TAIC_a_2024_001");
+  await expect(
+    page.locator(".results-table a", { hasText: "TAIC_a_2024_001" }),
+  ).toHaveAttribute("href", "https://www.taic.org.nz/inquiry/ao-2024-001");
   await expect(page.locator(".summary-card").first()).toContainText("Document type");
+
+  const stateResponse = await request.get("/api/test-state");
+  const stateBody = (await stateResponse.json()) as {
+    searchRequests: Array<Record<string, unknown>>;
+  };
+  expect(stateBody.searchRequests.at(-1)).toMatchObject({
+    location: "Wellington",
+    occurrence_types: ["engine failure"],
+    fatalities_min: 1,
+    fatalities_max: 3,
+    entire_reports: true,
+  });
 });
 
 test("admin overview renders for an allowlisted admin", async ({ page }) => {

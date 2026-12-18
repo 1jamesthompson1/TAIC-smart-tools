@@ -307,6 +307,7 @@ One knowledge-search result row.
 | <a id="fatalities"></a> `fatalities?` | `number` |
 | <a id="injuries"></a> `injuries?` | `number` |
 | <a id="location"></a> `location?` | `string` \| `null` |
+| <a id="matched"></a> `matched?` | `string` |
 | <a id="mode"></a> `mode?` | `string` |
 | <a id="occurrence_date"></a> `occurrence_date?` | `string` \| `null` |
 | <a id="occurrence_type"></a> `occurrence_type?` | `string` \| `null` |

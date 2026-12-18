@@ -11,6 +11,7 @@ from app import validate_runtime_config
 from backend import storage
 
 UNAUTHORIZED = 401
+HTTP_BAD_REQUEST = 400
 HTTP_NOT_FOUND = 404
 HTTP_OK = 200
 AZURE_HOSTING_VARS = (
@@ -90,6 +91,57 @@ class TestAppSmoke:
         assert body["username"] == "user@taic.org.nz"
         assert body["display_name"] == "Easy User"
         assert body["is_admin"] is False
+
+
+class TestSearchApi:
+    """Tests for knowledge-search filter forwarding."""
+
+    @staticmethod
+    def _principal_header() -> str:
+        payload = {
+            "auth_typ": "aad",
+            "claims": [
+                {"typ": "name", "val": "Easy User"},
+                {"typ": "preferred_username", "val": "User@TAIC.org.nz"},
+            ],
+        }
+        return base64.b64encode(json.dumps(payload).encode()).decode("ascii")
+
+    def test_search_forwards_metadata_filters(self, client, monkeypatch):
+        """Location, occurrence types, and fatalities bounds reach SearchParams."""
+        monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "true")
+        headers = {"x-ms-client-principal": self._principal_header()}
+        session = client.get("/api/session", headers=headers)
+        assert session.status_code == HTTP_OK
+        csrf_headers = {**headers, "X-CSRF-Token": session.json()["csrf_token"]}
+        searcher = client.app.state.services.searching
+        searcher.knowledge_search.reset_mock()
+
+        response = client.post(
+            "/api/search",
+            headers=csrf_headers,
+            json={
+                "query": "",
+                "location": " Wellington ",
+                "occurrence_types": ["Derailment", "Collision"],
+                "fatalities_min": 1,
+                "fatalities_max": 3,
+            },
+        )
+
+        assert response.status_code == HTTP_OK
+        params = searcher.knowledge_search.call_args.args[0]
+        assert params.location == "Wellington"
+        assert params.occurrence_type == ["Derailment", "Collision"]
+        assert params.fatalities_range == (1, 3)
+
+        invalid = client.post(
+            "/api/search",
+            headers=csrf_headers,
+            json={"query": "", "fatalities_min": 5, "fatalities_max": 2},
+        )
+        assert invalid.status_code == HTTP_BAD_REQUEST
+        assert "fatalities_min" in invalid.json()["detail"]
 
 
 class TestSecurityConfig:

@@ -151,6 +151,164 @@ def _as_float(value: Any, *, field: str, default: float) -> float:
     return parsed
 
 
+def search_result_records(
+    results: Any,
+    *,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Convert search result rows into JSON-safe dictionaries.
+
+    Search result frames can contain NaN/NaT values in numeric or datetime
+    columns. Replacing missing values with None on the original dtypes turns
+    them back into NaN/NaT, which then fails strict JSON serialization with an
+    internal server error. Converting to object dtype first keeps None intact.
+
+    Args:
+        results: Candidate result frame.
+        limit: Maximum number of rows to return.
+
+    Returns:
+        list[dict[str, Any]]: JSON-safe result records.
+    """
+    if not isinstance(results, pd.DataFrame) or results.empty:
+        return []
+    display = results.head(limit).copy()
+    if "document" in display.columns:
+        display["document"] = display["document"].astype(str).str.slice(0, 2000)
+    display = display.astype(object)
+    display = display.where(pd.notna(display), None)
+    display = display.replace([float("inf"), float("-inf")], None)
+    return display.to_dict(orient="records")
+
+
+_DOCUMENT_TYPE_LABELS = {
+    "safety_issue": "Safety issue",
+    "recommendation": "Recommendation",
+    "section": "Section",
+    "summary": "Summary",
+    "report_text": "Report text",
+}
+
+
+def group_report_results(results: Any) -> pd.DataFrame:
+    """Collapse matching snippet rows into one row per report.
+
+    Args:
+        results: Matched search result rows.
+
+    Returns:
+        pd.DataFrame: One row per report with a ``matched`` summary column.
+    """
+    if not isinstance(results, pd.DataFrame) or results.empty:
+        return pd.DataFrame() if not isinstance(results, pd.DataFrame) else results
+    if "report_id" not in results.columns:
+        return results
+
+    grouped_rows: list[dict[str, Any]] = []
+    for _, group in results.groupby("report_id", sort=False, dropna=False):
+        row = group.iloc[0].to_dict()
+        if "relevance" in results.columns:
+            row["relevance"] = group["relevance"].max()
+        type_counts = (
+            group["document_type"].dropna().astype(str).value_counts()
+            if "document_type" in group.columns
+            else pd.Series(dtype="int64")
+        )
+        matched = ", ".join(
+            f"{_DOCUMENT_TYPE_LABELS.get(doc_type, doc_type)} ({int(count)})"
+            for doc_type, count in type_counts.items()
+        )
+        row["matched"] = matched or "—"
+        row["document_type"] = "report"
+        row.pop("document_id", None)
+        grouped_rows.append(row)
+    return pd.DataFrame(grouped_rows)
+
+
+def _format_search_outcome(
+    results: pd.DataFrame,
+    info: dict[str, Any],
+    *,
+    entire_reports: bool,
+) -> tuple[pd.DataFrame, str]:
+    """Group results when requested and build the result summary message.
+
+    Args:
+        results: Raw matching snippet rows.
+        info: Search info dictionary updated in place.
+        entire_reports: Whether to collapse rows into reports.
+
+    Returns:
+        tuple[pd.DataFrame, str]: Final result frame and message.
+    """
+    if entire_reports and isinstance(results, pd.DataFrame):
+        results = group_report_results(results)
+        info["total_results"] = len(results)
+        info["relevant_results"] = len(results)
+    noun = "reports" if entire_reports else "results"
+    message = (
+        f"Found {info.get('relevant_results', len(results))} {noun} from database."
+        if not results.empty
+        else "No results found for the given criteria."
+    )
+    return results, message
+
+
+def _optional_non_negative_int(value: Any, *, field: str) -> int | None:
+    """Parse an optional non-negative integer filter value.
+
+    Args:
+        value: Raw request value.
+        field: Field name for validation errors.
+
+    Returns:
+        int | None: Parsed value, or None when omitted.
+
+    Raises:
+        HTTPException: 400 when the value is not a non-negative integer.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    parsed = _as_int(value, field=field, default=0)
+    if parsed < 0:
+        raise HTTPException(status_code=400, detail=f"{field} must be >= 0")
+    return parsed
+
+
+def _fatalities_range(body: dict[str, Any]) -> tuple[int, int] | None:
+    """Build a fatalities range from optional min/max request fields.
+
+    Args:
+        body: Search request body.
+
+    Returns:
+        tuple[int, int] | None: Inclusive bounds, with -1 for no upper bound.
+
+    Raises:
+        HTTPException: 400 when values are invalid or min exceeds max.
+    """
+    lower = _optional_non_negative_int(
+        body.get("fatalities_min"),
+        field="fatalities_min",
+    )
+    upper = _optional_non_negative_int(
+        body.get("fatalities_max"),
+        field="fatalities_max",
+    )
+    if lower is None and upper is None:
+        return None
+    if lower is None:
+        lower = 0
+    if upper is None:
+        return (lower, -1)
+    if lower > upper:
+        raise HTTPException(
+            status_code=400,
+            detail="fatalities_min must be less than or equal to fatalities_max",
+        )
+    return (lower, upper)
+
+
 def _as_str_list(
     value: Any,
     *,
@@ -344,13 +502,7 @@ def mount_web_api(  # noqa: C901, PLR0915
         search_id = _require_record_id(search_id, "search ID")
         data = _load_detailed_search(user.username, search_id)
         results = data.get("results")
-        records = []
-        if isinstance(results, pd.DataFrame) and not results.empty:
-            display = results.copy()
-            if "document" in display.columns:
-                display["document"] = display["document"].astype(str).str.slice(0, 2000)
-            display = display.where(pd.notna(display), None)
-            records = display.head(500).to_dict(orient="records")
+        records = search_result_records(results)
         download = data.get("download_dict", {})
         settings = download.get("settings")
         return {
@@ -383,8 +535,13 @@ def mount_web_api(  # noqa: C901, PLR0915
             )
         }
 
+    @router.get("/search/options")
+    def search_options() -> dict[str, Any]:
+        """Return available values for knowledge-search filter inputs."""
+        return {"occurrence_types": searching.get_occurrence_types()}
+
     @router.post("/search")
-    def run_search(  # noqa: PLR0914
+    def run_search(  # noqa: PLR0914, PLR0915
         request: Request,
         user: CurrentUser,
         body: dict[str, Any] | None = None,
@@ -425,6 +582,21 @@ def mount_web_api(  # noqa: C901, PLR0915
         if not agencies:
             agencies = ["TAIC"]
         relevance = _as_float(body.get("relevance"), field="relevance", default=0.2)
+        location_value = body.get("location")
+        if location_value is not None and not isinstance(location_value, str):
+            raise HTTPException(status_code=400, detail="location must be a string")
+        location = (location_value or "").strip() or None
+        occurrence_types = [
+            item.strip()
+            for item in _as_str_list(
+                body.get("occurrence_types"),
+                field="occurrence_types",
+                default=[],
+            )
+            if item.strip()
+        ]
+        fatalities_range = _fatalities_range(body)
+        entire_reports = bool(body.get("entire_reports"))
 
         search_type = (
             "none"
@@ -453,6 +625,9 @@ def mount_web_api(  # noqa: C901, PLR0915
             document_type=mapped_docs,
             modes=mapped_modes,
             agencies=agencies,
+            location=location,
+            occurrence_type=occurrence_types,
+            fatalities_range=fatalities_range,
         )
 
         search_start = datetime.now(tz=timezone.utc)
@@ -469,23 +644,17 @@ def mount_web_api(  # noqa: C901, PLR0915
                 username=username,
                 include_plots=False,
             )
-            message = (
-                f"Found {info.get('relevant_results', len(results_df))} results from database."
-                if not results_df.empty
-                else "No results found for the given criteria."
+            results_df, message = _format_search_outcome(
+                results_df,
+                info,
+                entire_reports=entire_reports,
             )
         except Exception as exc:
             logger.exception("Search failed")
             error_info = {"error": str(exc), "error_type": type(exc).__name__}
             message = f"Search failed: {exc}"
 
-        records = []
-        if isinstance(results_df, pd.DataFrame) and not results_df.empty:
-            display = results_df.copy()
-            if "document" in display.columns:
-                display["document"] = display["document"].astype(str).str.slice(0, 2000)
-            display = display.head(500).where(pd.notna(display.head(500)), None)
-            records = display.to_dict(orient="records")
+        records = search_result_records(results_df)
 
         if not version.logs_disabled():
             try:

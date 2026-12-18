@@ -232,6 +232,7 @@ export interface SearchResultRow {
   agency?: string;
   url?: string;
   document_type?: string;
+  matched?: string;
   location?: string | null;
   occurrence_date?: string | null;
   occurrence_type?: string | null;

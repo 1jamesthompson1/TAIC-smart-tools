@@ -406,6 +406,7 @@ class Searcher:
         # Row counts are expensive for remote tables; cache once at startup so
         # request handlers do not block on a full table scan.
         self.row_count = self.all_document_types_table.count_rows()
+        self._occurrence_types: list[str] | None = None
         # Keep rich table for interactive CLI, but also log structured info
         logger.info(
             "Searcher config: uri=%s table=%s version=%s last_updated=%s rows=%d columns=%s",
@@ -445,6 +446,36 @@ class Searcher:
             msg = "agency column not found in table"
             raise ValueError(msg)
 
+    def get_occurrence_types(self) -> list[str]:
+        """Return the sorted occurrence types available for filtering.
+
+        Variants differing only by case or surrounding whitespace are merged,
+        keeping the most common trimmed label. The distinct set is cached after
+        the first call because UI filter options are requested separately from
+        the search itself.
+
+        Returns:
+            list[str]: Sorted occurrence type labels.
+        """
+        if self._occurrence_types is None:
+            results = (
+                self.all_document_types_table
+                .search()
+                .select(["occurrence_type"])
+                .limit(self.row_count)
+                .to_pandas()
+            )
+            raw_values = results["occurrence_type"].dropna().astype(str).str.strip()
+            counts = raw_values[raw_values != ""].value_counts()
+            canonical: dict[str, tuple[str, int]] = {}
+            for value, count in counts.items():
+                key = value.casefold()
+                current = canonical.get(key)
+                if current is None or count > current[1]:
+                    canonical[key] = (value, int(count))
+            self._occurrence_types = [canonical[key][0] for key in sorted(canonical)]
+        return list(self._occurrence_types)
+
     @staticmethod
     def _in_list(column: str, values: list[str]) -> str | None:
         """Build an IN clause for a non-empty list of values.
@@ -477,6 +508,28 @@ class Searcher:
         if len(values) == 1:
             return f"{column} = {_sql_string(values[0])}"
         return Searcher._in_list(column, values)
+
+    @staticmethod
+    def _occurrence_type_clause(values: list[str] | None) -> str | None:
+        """Build a case- and whitespace-insensitive occurrence type clause.
+
+        Args:
+            values: Occurrence type labels to include.
+
+        Returns:
+            str | None: Clause, or None when there are no non-empty values.
+        """
+        if not values:
+            return None
+        normalised = sorted({
+            value.strip().casefold()
+            for value in values
+            if isinstance(value, str) and value.strip()
+        })
+        if not normalised:
+            return None
+        quoted = ", ".join(_sql_string(value) for value in normalised)
+        return f"lower(trim(occurrence_type)) in ({quoted})"
 
     @staticmethod
     def _range_clause(
@@ -559,7 +612,7 @@ class Searcher:
             Searcher._in_or_eq("mode", modes),
             Searcher._in_or_eq("agency", agencies),
             (f"location like {_sql_string(f'%{location}%')}" if location else None),
-            Searcher._in_or_eq("occurrence_type", occurrence_type),
+            Searcher._occurrence_type_clause(occurrence_type),
             Searcher._range_clause("fatalities", fatalities_range),
             Searcher._range_clause("injuries", injuries_range),
             Searcher._metadata_filter_clause(metadata_filter),
