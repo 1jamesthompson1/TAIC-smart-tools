@@ -1,6 +1,39 @@
 # CHANGELOG
 
 
+## v1.1.0 (2026-12-18)
+
+### Bug Fixes
+
+- Add links to footers for commits and production links
+  ([`2d5aa50`](https://github.com/1jamesthompson1/TAIC-smart-tools/commit/2d5aa50b8bd23af5c560ad46f3b4ca31b6f156c5))
+
+- Remove conversation hash
+  ([`776fa12`](https://github.com/1jamesthompson1/TAIC-smart-tools/commit/776fa12349ffbdf61e30fbbc5f60867c580c91f9))
+
+- Sync vector database on container startup
+  ([`705454b`](https://github.com/1jamesthompson1/TAIC-smart-tools/commit/705454b0df000089d9e6fe2d3093fd3291ef0e88))
+
+### Features
+
+- **admin**: Show conversation environment/version and legacy transcripts
+  ([`8a12c5c`](https://github.com/1jamesthompson1/TAIC-smart-tools/commit/8a12c5cd94663a7fe55aab65dc2bc0649ff7e6ca))
+
+- Store environment alongside app version on conversation metadata rows - Show environment and
+  version columns in admin conversation tables - Add read-only adapter for legacy flat-list
+  conversation blobs
+
+- **search**: Add metadata filters, report links, and entire-report results
+  ([`f61a820`](https://github.com/1jamesthompson1/TAIC-smart-tools/commit/f61a820d877ebfe785b418b51b64190c4e3404ac))
+
+- Fix search 500 error when result rows contain NaN/NaT values - Add location, occurrence type, and
+  fatalities min/max filters - Match occurrence types case-insensitively and dedupe filter
+  suggestions - Add Entire reports mode grouping matches into one row per report - Add Matched
+  column showing matched document types and counts - Link report IDs to agency report pages - Fix
+  search icon and placeholder alignment - Add tooltip explaining Entire reports mode - Update search
+  docs and regression/e2e tests
+
+
 ## v1.0.0 (2026-12-17)
 
 ### Continuous Integration
