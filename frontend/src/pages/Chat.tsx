@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { Download, Plus, Search, Trash2 } from "lucide-react";
+import { Download, Plus, Search, Share2, Trash2 } from "lucide-react";
 import {
   AssistantRuntimeProvider,
   ExportedMessageRepository,
@@ -169,6 +169,8 @@ export function ChatPage() {
   const navigate = useNavigate();
   const [activeId, setActiveId] = useState<string | null>(id ?? null);
   const [title, setTitle] = useState("");
+  const [lastUpdated, setLastUpdated] = useState("");
+  const [copiedId, setCopiedId] = useState(false);
   const [initialMessages, setInitialMessages] = useState<any[]>([]);
   const [conversations, setConversations] = useState<ChatConversationMeta[]>([]);
   const [conversationSearch, setConversationSearch] = useState("");
@@ -207,6 +209,7 @@ export function ChatPage() {
         transcript: TranscriptItem[];
       }>(`/conversations/${encodeURIComponent(conversationId)}`);
       setTitle(response.conversation?.conversation_title || "");
+      setLastUpdated(response.conversation?.last_updated || "");
     } catch {
       // A brand-new thread has no saved conversation yet.
     }
@@ -222,11 +225,13 @@ export function ChatPage() {
       locallyCreated.current.add(next);
       setActiveId(next);
       setTitle("");
+      setLastUpdated("");
       setInitialMessages([]);
       navigate(`/chat/${next}`, { replace: true });
       return;
     }
     setActiveId(id);
+    setCopiedId(false);
   }, [id, navigate]);
 
   useEffect(() => {
@@ -234,6 +239,7 @@ export function ChatPage() {
     if (locallyCreated.current.has(activeId)) {
       setLoadingConversation(false);
       setTitle("");
+      setLastUpdated("");
       setInitialMessages([]);
       return;
     }
@@ -247,12 +253,14 @@ export function ChatPage() {
       .then((response) => {
         if (cancelled) return;
         setTitle(response.conversation?.conversation_title || "");
+        setLastUpdated(response.conversation?.last_updated || "");
         setInitialMessages(transcriptToAgui(response.transcript || []));
       })
       .catch((caught: any) => {
         if (cancelled) return;
         if (caught?.status === 404) {
           setTitle("");
+          setLastUpdated("");
           setInitialMessages([]);
           return;
         }
@@ -278,9 +286,27 @@ export function ChatPage() {
     const next = crypto.randomUUID();
     locallyCreated.current.add(next);
     setTitle("");
+    setLastUpdated("");
+    setCopiedId(false);
     setInitialMessages([]);
     setError("");
     navigate(`/chat/${next}`);
+  }
+
+  async function shareConversationId() {
+    if (!activeId) return;
+    const message = [
+      `Conversation: ${title || "Untitled"}`,
+      `ID: ${activeId}`,
+      `Last message date: ${lastUpdated || "Unknown"}`,
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(message);
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 2000);
+    } catch {
+      setError("Could not copy conversation details to the clipboard.");
+    }
   }
 
   async function confirmDelete() {
@@ -365,18 +391,27 @@ export function ChatPage() {
         <div className="chat-header">
           <div>
             <h1>{title || "TAIC Smart Assistant"}</h1>
-            {activeId && <div className="muted small mono">{activeId}</div>}
           </div>
           <div className="chat-header-actions">
             {activeId && title && (
-              <a
-                className="button secondary small"
-                href={`/api/conversations/${encodeURIComponent(activeId)}/transcript.pdf`}
-                download
-                title="Download PDF transcript"
-              >
-                <Download size={14} /> PDF
-              </a>
+              <>
+                <button
+                  type="button"
+                  className="secondary small"
+                  onClick={() => void shareConversationId()}
+                  title="Copy conversation title, ID, and last message date"
+                >
+                  <Share2 size={14} /> {copiedId ? "Copied!" : "Share ID"}
+                </button>
+                <a
+                  className="button secondary small"
+                  href={`/api/conversations/${encodeURIComponent(activeId)}/transcript.pdf`}
+                  download
+                  title="Download PDF transcript"
+                >
+                  <Download size={14} /> PDF
+                </a>
+              </>
             )}
           </div>
         </div>

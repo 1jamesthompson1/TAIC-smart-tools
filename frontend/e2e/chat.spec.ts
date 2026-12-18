@@ -178,6 +178,23 @@ test("an existing conversation loads its transcript", async ({ page }) => {
   await page.goto("/chat/e2e-loaded");
   await expect(page.locator(".chat-message.user")).toContainText("Loaded question");
   await expect(page.locator(".chat-message.assistant")).toContainText("Loaded answer");
+  await expect(page.locator(".chat-header")).not.toContainText("e2e-loaded");
+});
+
+test("a loaded conversation copies share details to the clipboard", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/chat/e2e-loaded");
+  const share = page.getByRole("button", { name: /share id/i });
+  await expect(share).toBeVisible();
+  await share.click();
+
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toContain("Conversation: E2E conversation");
+  expect(copied).toContain("ID: e2e-loaded");
+  expect(copied).toContain("Last message date: 2026-01-01 00:00:00");
 });
 
 test("conversation sidebar searches old conversations", async ({ page }) => {
