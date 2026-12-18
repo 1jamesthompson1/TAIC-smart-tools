@@ -236,6 +236,8 @@ def mount_web_api(  # noqa: C901, PLR0915
             "is_admin": user.is_admin,
             "csrf_token": admin_service.csrf_token(request),
             "app_version": version.get_display_version(),
+            "app_version_url": version.get_display_version_url(),
+            "production_app_url": version.get_production_app_url(),
             "db_version": searching.db_version,
             "data_last_updated": searching.last_updated,
             "environment": version.get_environment(),

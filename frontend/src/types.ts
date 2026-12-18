@@ -14,6 +14,8 @@ export interface AppSession {
   is_admin: boolean;
   csrf_token: string;
   app_version: string;
+  app_version_url?: string | null;
+  production_app_url?: string | null;
   db_version: number | string;
   data_last_updated: string;
   environment: string;

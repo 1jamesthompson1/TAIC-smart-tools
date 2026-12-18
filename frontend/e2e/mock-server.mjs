@@ -14,6 +14,7 @@ const session = {
   is_admin: true,
   csrf_token: "e2e-csrf",
   app_version: "e2e",
+  production_app_url: "https://ask.taic.org.nz",
   db_version: 1,
   data_last_updated: "2026-01-01",
   environment: "test",

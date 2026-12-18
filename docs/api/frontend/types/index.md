@@ -52,6 +52,7 @@ Session metadata returned by `/api/session`.
 | Property | Type |
 | ------ | ------ |
 | <a id="app_version"></a> `app_version` | `string` |
+| <a id="app_version_url"></a> `app_version_url?` | `string` \| `null` |
 | <a id="csrf_token"></a> `csrf_token` | `string` |
 | <a id="data_last_updated"></a> `data_last_updated` | `string` |
 | <a id="db_version"></a> `db_version` | `string` \| `number` |
@@ -59,6 +60,7 @@ Session metadata returned by `/api/session`.
 | <a id="display_name"></a> `display_name` | `string` |
 | <a id="environment"></a> `environment` | `string` |
 | <a id="is_admin"></a> `is_admin` | `boolean` |
+| <a id="production_app_url"></a> `production_app_url?` | `string` \| `null` |
 | <a id="username"></a> `username` | `string` |
 
 ***

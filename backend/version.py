@@ -7,6 +7,10 @@ import os
 import re
 from functools import cache
 from pathlib import Path
+from urllib.parse import quote
+
+REPOSITORY_URL = "https://github.com/1jamesthompson1/TAIC-smart-tools"
+PRODUCTION_APP_URL = "https://ask.taic.org.nz"
 
 # Only local/test runs may use NO_LOGIN/NO_LOGS or disable secure cookies.
 # Every deployed environment (dev, beta, staging, production) uses production
@@ -122,8 +126,7 @@ def logs_disabled() -> bool:
         bool: True when NO_LOGS is true outside production.
     """
     return (
-        os.getenv("NO_LOGS", "false").strip().lower() == "true"
-        and not is_production()
+        os.getenv("NO_LOGS", "false").strip().lower() == "true" and not is_production()
     )
 
 
@@ -153,8 +156,8 @@ def get_current_version() -> str:
 
 def _git_identity() -> tuple[str, str]:
     """Return the configured git branch and commit, if available."""
-    branch = os.getenv("GIT_BRANCH") or ""
-    commit = os.getenv("GIT_COMMIT") or os.getenv("COMMIT_HASH") or ""
+    branch = (os.getenv("GIT_BRANCH") or "").strip()
+    commit = (os.getenv("GIT_COMMIT") or os.getenv("COMMIT_HASH") or "").strip()
     return branch, commit
 
 
@@ -180,3 +183,35 @@ def get_display_version() -> str:
     if environment in {"dev", "beta"}:
         return f"{branch or 'unknown'}-{commit[:8] if commit else 'unknown'}"
     return get_current_version()
+
+
+def get_display_version_url() -> str:
+    """Return the GitHub link explaining the currently displayed version.
+
+    Dev, beta, and local branch/commit labels link to the deployed commit (or
+    branch when no commit is available). Staging and production semver labels
+    link to the matching GitHub release tag.
+
+    Returns:
+        The GitHub URL for the displayed version.
+    """
+    environment = get_environment()
+    branch, commit = _git_identity()
+    if environment in {"local", "dev", "beta"}:
+        if commit:
+            return f"{REPOSITORY_URL}/commit/{quote(commit, safe='')}"
+        if branch:
+            return f"{REPOSITORY_URL}/tree/{quote(branch, safe='/')}"
+        return REPOSITORY_URL
+    return f"{REPOSITORY_URL}/releases/tag/v{get_current_version()}"
+
+
+def get_production_app_url() -> str | None:
+    """Return the production app link for non-production environments.
+
+    Returns:
+        str | None: Production URL outside production, otherwise None.
+    """
+    if get_environment() == "production":
+        return None
+    return PRODUCTION_APP_URL

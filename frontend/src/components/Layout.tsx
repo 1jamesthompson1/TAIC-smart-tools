@@ -102,8 +102,32 @@ export function Layout({
           <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
         </div>
         <div className="footer-meta">
-          Data: {session.data_last_updated} · App: {session.app_version} · DB:{" "}
-          {String(session.db_version)} · Environment: {session.environment}
+          Data: {session.data_last_updated} · App:{" "}
+          {session.app_version_url ? (
+            <a
+              href={session.app_version_url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {session.app_version}
+            </a>
+          ) : (
+            session.app_version
+          )}{" "}
+          · DB: {String(session.db_version)} · Environment: {session.environment}
+          {session.production_app_url && (
+            <>
+              {" "}
+              ·{" "}
+              <a
+                href={session.production_app_url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                production app here
+              </a>
+            </>
+          )}
         </div>
       </footer>
     </>

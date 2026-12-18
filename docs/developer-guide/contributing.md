@@ -127,8 +127,9 @@ az pipelines run --name "deploy" --parameters branch="$(git branch --show-curren
 
 **What version is shown on the login page and home page:**
 
-- **Staging and production:** the version number from `pyproject.toml` (e.g. `0.8.1`). This is updated when a release is manually run via **Actions → Release**; PRs do not change the version.
-- **dev / beta:** the branch name and commit hash only (e.g. `clean-up-vector-db-download-path-9f3ab12c`), so each test deployment is uniquely identifiable without consuming a version number.
+- **Staging and production:** the version number from `pyproject.toml` (e.g. `0.8.1`), linked to the matching GitHub release. This is updated when a release is manually run via **Actions → Release**; PRs do not change the version.
+- **dev / beta:** the branch name and commit hash only (e.g. `clean-up-vector-db-download-path-9f3ab12c`), linked to that commit on GitHub, so each test deployment is uniquely identifiable without consuming a version number.
+- **Non-production environments:** the footer also links to the live production app at `https://ask.taic.org.nz` as **production app here**.
 
 The branch/commit label comes from the `GIT_BRANCH` and `GIT_COMMIT` app settings, which the deploy pipeline sets as **slot-specific settings** — they stay with the slot and never move to production during a slot swap.
 

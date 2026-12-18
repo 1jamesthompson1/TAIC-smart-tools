@@ -53,6 +53,100 @@ class TestGetDisplayVersion:
             assert version_module.get_display_version() == "unknown-unknown"
 
 
+class TestGetDisplayVersionUrl:
+    """Tests for linking the displayed version to GitHub."""
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        ("slot", "expected"),
+        [
+            ("production", f"{version_module.REPOSITORY_URL}/releases/tag/v0.8.1"),
+            ("staging", f"{version_module.REPOSITORY_URL}/releases/tag/v0.8.1"),
+            ("", f"{version_module.REPOSITORY_URL}/releases/tag/v0.8.1"),
+            (
+                "dev",
+                f"{version_module.REPOSITORY_URL}/commit/9f3ab12cdeadbeef",
+            ),
+            (
+                "beta",
+                f"{version_module.REPOSITORY_URL}/commit/9f3ab12cdeadbeef",
+            ),
+            (
+                "local",
+                f"{version_module.REPOSITORY_URL}/commit/9f3ab12cdeadbeef",
+            ),
+        ],
+    )
+    def test_display_version_url_by_slot(slot, expected):
+        """Semver links to the release; branch/commit labels link to the commit."""
+        with (
+            patch("backend.version.get_current_version", return_value="0.8.1"),
+            patch.dict(
+                os.environ,
+                {
+                    "APP_ENV": slot,
+                    "GIT_BRANCH": "feature-branch",
+                    "GIT_COMMIT": "9f3ab12cdeadbeef",
+                },
+                clear=False,
+            ),
+        ):
+            assert version_module.get_display_version_url() == expected
+
+    @staticmethod
+    def test_display_version_url_falls_back_to_branch_or_repo():
+        """Without a commit, link the branch; without either, link the repo."""
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "APP_ENV": "local",
+                    "GIT_BRANCH": "feature/clean-up",
+                    "GIT_COMMIT": "",
+                },
+                clear=True,
+            ),
+        ):
+            assert (
+                version_module.get_display_version_url()
+                == f"{version_module.REPOSITORY_URL}/tree/feature/clean-up"
+            )
+        with (
+            patch.dict(
+                os.environ,
+                {"APP_ENV": "dev", "GIT_BRANCH": "", "GIT_COMMIT": ""},
+                clear=True,
+            ),
+        ):
+            assert (
+                version_module.get_display_version_url()
+                == version_module.REPOSITORY_URL
+            )
+
+
+class TestProductionAppUrl:
+    """Tests for linking non-production environments to production."""
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "slot",
+        ["local", "test", "ci", "dev", "beta", "staging"],
+    )
+    def test_non_production_links_to_production(slot):
+        """Every non-production environment exposes the production link."""
+        with patch.dict(os.environ, {"APP_ENV": slot}, clear=True):
+            assert (
+                version_module.get_production_app_url()
+                == version_module.PRODUCTION_APP_URL
+            )
+
+    @staticmethod
+    def test_production_has_no_production_link():
+        """Production does not link to itself."""
+        with patch.dict(os.environ, {"APP_ENV": "production"}, clear=True):
+            assert version_module.get_production_app_url() is None
+
+
 class TestGetEnvironment:
     """Tests for the deployment environment name."""
 

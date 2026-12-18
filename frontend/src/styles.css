@@ -61,6 +61,7 @@ code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, m
 .footer-attribution a { color: inherit; }
 .footer-github { display: inline-flex; align-items: center; }
 .footer-meta { opacity: 0.8; }
+.footer-meta a { color: inherit; }
 .app-loading { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
 .subtitle { color: var(--muted); margin: 0 0 22px; }
 .muted { color: var(--muted); }
