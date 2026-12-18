@@ -170,6 +170,49 @@ def test_api_rejects_unsafe_path_ids(api_client, path):
     assert client.get(path).status_code == HTTPStatus.BAD_REQUEST
 
 
+def test_api_hides_dev_account_by_default_and_supports_include(api_client):
+    """Synthetic dev-account rows are hidden unless include_dev is requested."""
+    client, _ = api_client
+    _login(client)
+
+    overview = client.get("/api/admin/overview").json()
+    assert overview["stats"]["conversations_active"] == EXPECTED_ACTIVE
+    assert all(
+        row["username"] != "smart-tools-dev@taic.org.nz"
+        for row in overview["recent_conversations"]
+    )
+    assert overview["recent_searches"]
+    assert all(
+        row["username"] != "smart-tools-dev@taic.org.nz"
+        for row in overview["recent_searches"]
+    )
+
+    conversations = client.get("/api/admin/conversations").json()
+    assert all(
+        row["username"] != "smart-tools-dev@taic.org.nz"
+        for row in conversations["rows"]
+    )
+    conversations_with_dev = client.get(
+        "/api/admin/conversations?include_dev=true",
+    ).json()
+    assert any(
+        row["username"] == "smart-tools-dev@taic.org.nz"
+        for row in conversations_with_dev["rows"]
+    )
+
+    searches = client.get("/api/admin/searches").json()
+    assert all(
+        row["username"] != "smart-tools-dev@taic.org.nz" for row in searches["rows"]
+    )
+    searches_with_dev = client.get("/api/admin/searches?include_dev=true").json()
+    assert any(
+        row["username"] == "smart-tools-dev@taic.org.nz"
+        for row in searches_with_dev["rows"]
+    )
+    overview_with_dev = client.get("/api/admin/overview?include_dev=true").json()
+    assert overview_with_dev["stats"]["conversations_active"] == EXPECTED_ACTIVE + 1
+
+
 def test_api_overview_filters_app_version(api_client):
     """The overview can be restricted to one app version."""
     client, _ = api_client

@@ -120,11 +120,13 @@ One conversation metadata row in the admin console.
 | Property | Type |
 | ------ | ------ |
 | <a id="app_version-2"></a> `app_version` | `string` |
+| <a id="app_version_url-1"></a> `app_version_url?` | `string` \| `null` |
 | <a id="conversation_title-1"></a> `conversation_title` | `string` |
 | <a id="created_at-1"></a> `created_at` | `string` |
 | <a id="db_version-1"></a> `db_version` | `string` |
 | <a id="deleted"></a> `deleted` | `boolean` |
 | <a id="deleted_at"></a> `deleted_at` | `string` |
+| <a id="environment-1"></a> `environment?` | `string` |
 | <a id="id-1"></a> `id` | `string` |
 | <a id="last_error"></a> `last_error?` | `string` |
 | <a id="last_error_at"></a> `last_error_at?` | `string` |
@@ -327,6 +329,7 @@ One knowledge-search metadata row in the admin console.
 | Property | Type |
 | ------ | ------ |
 | <a id="app_version-4"></a> `app_version` | `string` |
+| <a id="app_version_url-2"></a> `app_version_url?` | `string` \| `null` |
 | <a id="blob_name"></a> `blob_name` | `string` |
 | <a id="created_at-3"></a> `created_at` | `string` |
 | <a id="error_message-1"></a> `error_message` | `string` |

@@ -192,8 +192,8 @@ def _entry_kind(
     if title.startswith("🧠") or content.startswith("🧠"):
         return "reasoning"
     if (
-        title.startswith(("🔧", "📖"))
-        or content.startswith(("🔧", "📖"))
+        title.startswith(("🔧", "📖", "🔍"))
+        or content.startswith(("🔧", "📖", "🔍"))
         or any(item.get("type") == "function_call" for item in model_items)
     ):
         return "tool"
@@ -560,3 +560,56 @@ class ConversationHistory:
             ConversationHistory: Parsed history.
         """
         return cls(data)
+
+
+def legacy_entries_to_history(entries: list[Any]) -> ConversationHistory:
+    """Convert legacy flat role/content entries into canonical display history.
+
+    Pre-AG-UI blobs stored a list of entries with ``role``, ``content``,
+    ``metadata``, and ``options`` but no ``model_items``. This adapter keeps
+    those conversations readable in the admin console without changing the
+    strict canonical storage parser.
+
+    Args:
+        entries: Legacy blob entries.
+
+    Returns:
+        ConversationHistory: Normalised display history.
+    """
+    history = ConversationHistory([])
+    for raw in entries or []:
+        if not isinstance(raw, dict):
+            continue
+        # Very early blobs wrapped display fields under ``display`` alongside
+        # the model-facing ``ai`` message.
+        if isinstance(raw.get("display"), dict):
+            source = raw["display"]
+        elif "role" in raw or "content" in raw:
+            source = raw
+        elif isinstance(raw.get("ai"), dict) and (
+            "role" in raw["ai"] or "content" in raw["ai"]
+        ):
+            source = raw["ai"]
+        else:
+            continue
+        role = source.get("role")
+        content = source.get("content")
+        if role is None and content is None:
+            continue
+        metadata = _normalise_metadata(source.get("metadata"))
+        text = "" if content is None else str(content)
+        entry = ChatEntry(
+            role=str(role or "assistant"),
+            content=text,
+            metadata=metadata,
+            model_items=[],
+            kind=_entry_kind(
+                None,
+                metadata=metadata,
+                content=text,
+                model_items=[],
+            ),
+        )
+        history.entries.append(entry)
+    history.finish_turn()
+    return history

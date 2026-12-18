@@ -114,6 +114,100 @@ def test_load_derives_display_from_canonical_snapshot():
     assert [entry["content"] for entry in loaded["messages"]] == ["Hello", "Hi"]
 
 
+class LegacyBlobStore(FakeBlobStore):
+    """Blob store with only a pre-AG-UI flat-list conversation blob."""
+
+    def __init__(self, legacy_entries):
+        """Store the legacy blob fixture."""
+        super().__init__(None)
+        self.legacy_entries = legacy_entries
+        self.requested: list[str] = []
+
+    def retrieve_blob(self, name):
+        """Return the legacy entries for the legacy blob name."""
+        self.requested.append(name)
+        if name == "user@example.com/conversation-1.json":
+            return self.legacy_entries
+        return None
+
+
+def test_load_derives_display_from_legacy_flat_entries():
+    """Old flat role/content blobs remain readable through the adapter."""
+    legacy_entries = [
+        {"role": "user", "content": "Old question", "metadata": None, "options": None},
+        {
+            "role": "assistant",
+            "content": "Old answer",
+            "metadata": {"title": "Answer"},
+            "options": None,
+        },
+        {
+            "role": "assistant",
+            "content": "🔧 search({})",
+            "metadata": {"title": "🔧 search"},
+            "options": None,
+        },
+    ]
+    blob_store = LegacyBlobStore(legacy_entries)
+    store = ConversationMetadataStore(FakeTable(), blob_store)
+
+    loaded = store.load_single_conversation("user@example.com", "conversation-1")
+
+    assert loaded is not None
+    assert [entry["content"] for entry in loaded["messages"]] == [
+        "Old question",
+        "Old answer",
+        "🔧 search({})",
+    ]
+    assert all("model_items" in entry for entry in loaded["messages"])
+    assert loaded["messages"][2]["kind"] == "tool"
+    assert "user@example.com/conversation-1.json" in blob_store.requested
+
+
+def test_load_derives_display_from_legacy_ai_display_entries():
+    """Earliest blobs wrapped display entries in {ai, display} objects."""
+    legacy_entries = [
+        {
+            "ai": {"role": "user", "content": "AI question"},
+            "display": {"role": "user", "content": "Shown question"},
+        },
+        {
+            "ai": {"role": "assistant", "content": "AI answer"},
+            "display": {
+                "role": "assistant",
+                "content": "Shown answer",
+                "metadata": {"title": "Answer"},
+            },
+        },
+    ]
+    blob_store = LegacyBlobStore(legacy_entries)
+    store = ConversationMetadataStore(FakeTable(), blob_store)
+
+    loaded = store.load_single_conversation("user@example.com", "conversation-1")
+
+    assert loaded is not None
+    assert [entry["content"] for entry in loaded["messages"]] == [
+        "Shown question",
+        "Shown answer",
+    ]
+
+
+def test_create_or_update_stores_environment():
+    """New conversation rows record the environment alongside the version."""
+    table = FakeTable()
+    store = ConversationMetadataStore(table, FakeBlobStore(SNAPSHOT))
+    history = ConversationHistory([])
+    history.add_message("user", "hello")
+
+    assert store.create_or_update_conversation(
+        username="user@example.com",
+        conversation_id="conversation-1",
+        db_version=1,
+        history=history,
+    )
+    assert table.entity["environment"] == "test"
+
+
 def test_deleted_conversation_is_not_loaded_for_users():
     """Soft-deleted conversations are hidden from normal loads."""
     store = ConversationMetadataStore(

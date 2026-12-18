@@ -65,6 +65,8 @@ const server = http.createServer(async (req, res) => {
           conversation_title: "Helicopter engine failures",
           created_at: "2026-01-01 00:00:00",
           last_updated: "2026-01-01 00:00:00",
+          environment: "test",
+          app_version: "e2e",
           message_count: 2,
         },
         {
@@ -72,6 +74,8 @@ const server = http.createServer(async (req, res) => {
           conversation_title: "Rail safety recommendations",
           created_at: "2026-01-02 00:00:00",
           last_updated: "2026-01-02 00:00:00",
+          environment: "production",
+          app_version: "1.0.0",
           message_count: 2,
         },
       ],
@@ -235,7 +239,40 @@ const server = http.createServer(async (req, res) => {
     json(res, 200, {
       stats,
       trace_error: "",
-      recent_conversations: [],
+      recent_conversations: [
+        {
+          username: "e2e@example.com",
+          id: "e2e-loaded",
+          conversation_title: "Helicopter engine failures",
+          message_count: 2,
+          created_at: "2026-01-01 00:00:00",
+          last_updated: "2026-01-01 00:00:00",
+          deleted: false,
+          deleted_at: "",
+          environment: "test",
+          app_version: "e2e",
+          app_version_url: "https://github.com/1jamesthompson1/TAIC-smart-tools/commit/12345678",
+          db_version: "1",
+          trace_cost: 0.12,
+        },
+      ],
+      recent_searches: [
+        {
+          username: "e2e@example.com",
+          search_id: "e2e-search",
+          query: "engine failure",
+          search_type: "vector",
+          total_results: 12,
+          relevant_results: 3,
+          has_error: false,
+          error_message: "",
+          search_timestamp: "2026-01-01 00:00:00",
+          created_at: "2026-01-01 00:00:00",
+          blob_name: "e2e@example.com/e2e-search.json",
+          app_version: "e2e",
+          app_version_url: "https://github.com/1jamesthompson1/TAIC-smart-tools/commit/12345678",
+        },
+      ],
       versions: [],
       selected_version: "",
       nzd_per_usd: 1.84,
@@ -243,7 +280,45 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/api/admin/conversations") {
-    json(res, 200, { rows: [], total: 0, page: 1, pages: 1, nzd_per_usd: 1.84 });
+    json(res, 200, {
+      rows: [
+        {
+          username: "e2e@example.com",
+          id: "e2e-loaded",
+          conversation_title: "Helicopter engine failures",
+          message_count: 2,
+          user_message_count: 1,
+          created_at: "2026-01-01 00:00:00",
+          last_updated: "2026-01-01 00:00:00",
+          deleted: false,
+          deleted_at: "",
+          environment: "test",
+          app_version: "e2e",
+          app_version_url: "https://github.com/1jamesthompson1/TAIC-smart-tools/commit/12345678",
+          db_version: "1",
+        },
+        {
+          username: "e2e@example.com",
+          id: "e2e-other",
+          conversation_title: "Rail safety recommendations",
+          message_count: 2,
+          user_message_count: 1,
+          created_at: "2026-01-02 00:00:00",
+          last_updated: "2026-01-02 00:00:00",
+          deleted: false,
+          deleted_at: "",
+          environment: "production",
+          app_version: "1.0.0",
+          app_version_url: "https://github.com/1jamesthompson1/TAIC-smart-tools/releases/tag/v1.0.0",
+          db_version: "1",
+        },
+      ],
+      total: 2,
+      page: 1,
+      pages: 1,
+      trace_error: "",
+      nzd_per_usd: 1.84,
+    });
     return;
   }
   if (url.pathname === "/api/admin/searches") {

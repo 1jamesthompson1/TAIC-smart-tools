@@ -124,6 +124,30 @@ class TestGetDisplayVersionUrl:
             )
 
 
+class TestUrlForVersion:
+    """Tests for linking stored admin table version labels to GitHub."""
+
+    @staticmethod
+    def test_semver_links_to_release():
+        """Semantic versions link to their release tag."""
+        assert version_module.url_for_version("1.0.0") == (
+            f"{version_module.REPOSITORY_URL}/releases/tag/v1.0.0"
+        )
+
+    @staticmethod
+    def test_branch_commit_links_to_commit():
+        """Display labels ending in a commit hash link to that commit."""
+        assert version_module.url_for_version("main-705454b0") == (
+            f"{version_module.REPOSITORY_URL}/commit/705454b0"
+        )
+
+    @staticmethod
+    @pytest.mark.parametrize("value", ["", "local", "unknown"])
+    def test_other_labels_link_to_repository(value):
+        """Labels without a known commit/tag fall back to the repository."""
+        assert version_module.url_for_version(value) == version_module.REPOSITORY_URL
+
+
 class TestProductionAppUrl:
     """Tests for linking non-production environments to production."""
 

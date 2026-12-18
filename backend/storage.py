@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 import pandas as pd
 import plotly.io
@@ -32,6 +33,7 @@ from .azure_ai import get_credential
 from .conversation import (
     ChatEntry,
     ConversationHistory,
+    legacy_entries_to_history,
     timestamp_sort_key,
 )
 
@@ -532,6 +534,7 @@ def _conversation_record(entity: dict) -> dict:
         "deleted_at": entity.get("deleted_at", ""),
         "blob_name": entity.get("blob_name")
         or snapshot_blob_name(username, conversation_id),
+        "environment": entity.get("environment", ""),
         "app_version": entity.get("app_version", ""),
         "db_version": entity.get("db_version", ""),
         "last_run_status": entity.get("last_run_status", ""),
@@ -662,6 +665,7 @@ class ConversationMetadataStore(_CachedTableStore):
             "created_at": existing_entity.get("created_at", now)
             if existing_entity
             else now,
+            "environment": version.get_environment(),
             "app_version": version.get_display_version(),
             "db_version": db_version,
             "deleted": False,
@@ -832,18 +836,31 @@ class ConversationMetadataStore(_CachedTableStore):
             username,
             conversation_id,
         )
-        if not (
-            isinstance(snapshot, dict) and isinstance(snapshot.get("messages"), list)
-        ):
-            return None
-        try:
-            # Imported lazily to avoid a storage <-> agui_store import cycle.
-            from backend.agui_store import agui_messages_to_history  # noqa: PLC0415
+        try:  # noqa: PLW0717
+            if isinstance(snapshot, dict) and isinstance(
+                snapshot.get("messages"),
+                list,
+            ):
+                # Imported lazily to avoid a storage <-> agui_store import cycle.
+                from backend.agui_store import (  # noqa: PLC0415
+                    agui_messages_to_history,
+                )
 
-            messages = agui_messages_to_history(snapshot["messages"]).to_storage()
+                messages = agui_messages_to_history(
+                    snapshot["messages"],
+                ).to_storage()
+            else:
+                legacy_entries = self._retrieve_legacy_entries(
+                    metadata,
+                    username,
+                    conversation_id,
+                )
+                if legacy_entries is None:
+                    return None
+                messages = legacy_entries_to_history(legacy_entries).to_storage()
         except (TypeError, ValueError):
             logger.exception(
-                "Could not derive display history from AG-UI snapshot %s/%s",
+                "Could not derive display history from conversation blob %s/%s",
                 username,
                 conversation_id,
             )
@@ -853,6 +870,50 @@ class ConversationMetadataStore(_CachedTableStore):
         if not metadata.get("message_count"):
             metadata["message_count"] = len(messages)
         return metadata
+
+    def _retrieve_legacy_entries(
+        self,
+        metadata: dict[str, Any],
+        username: str,
+        conversation_id: str,
+    ) -> list[Any] | None:
+        """Read a pre-AG-UI flat-list conversation blob when present.
+
+        Args:
+            metadata: Conversation metadata row.
+            username: Conversation owner.
+            conversation_id: Conversation ID.
+
+        Returns:
+            list[Any] | None: Legacy entries, or None when no legacy blob exists.
+        """
+        candidates: list[str] = []
+        blob_name = metadata.get("blob_name")
+        if (
+            isinstance(blob_name, str)
+            and blob_name
+            and not blob_name.endswith(".agui.json")
+        ):
+            candidates.append(blob_name)
+        legacy_name = _record_blob_name(username, conversation_id)
+        if legacy_name not in candidates:
+            candidates.append(legacy_name)
+
+        for name in candidates:
+            try:
+                raw = self.blob_store.retrieve_blob(name)
+            except Exception:
+                logger.exception(
+                    "Could not read legacy conversation blob %s for %s",
+                    name,
+                    username,
+                )
+                continue
+            if isinstance(raw, list):
+                return raw
+            if isinstance(raw, dict) and isinstance(raw.get("messages"), list):
+                return raw["messages"]
+        return None
 
     def list_all_conversations(
         self,
@@ -899,6 +960,7 @@ class ConversationMetadataStore(_CachedTableStore):
                     "deleted",
                     "deleted_at",
                     "blob_name",
+                    "environment",
                     "app_version",
                     "db_version",
                 ],

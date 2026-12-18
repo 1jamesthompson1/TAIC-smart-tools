@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from backend import version
+from backend.conversation import parse_stored_timestamp
 from backend.storage import is_valid_partition_key, is_valid_record_id
 from backend.usage import NZD_PER_USD, calculate_cost
 
@@ -24,6 +27,56 @@ from . import telemetry as trace_queries
 from .auth import AdminUser, require_admin
 
 logger = logging.getLogger(__name__)
+DEFAULT_DEV_ACCOUNT = "smart-tools-dev@taic.org.nz"
+
+
+def _dev_accounts() -> set[str]:
+    """Return synthetic dev account identities hidden from the admin console."""
+    accounts = {DEFAULT_DEV_ACCOUNT}
+    configured = os.getenv("DEV_EMAIL", "").strip().lower()
+    if configured:
+        accounts.add(configured)
+    return accounts
+
+
+def _without_dev_accounts(
+    rows: list[dict[str, Any]],
+    *,
+    include_dev: bool,
+) -> list[dict[str, Any]]:
+    """Filter synthetic dev-account rows unless explicitly requested.
+
+    Returns:
+        list[dict[str, Any]]: Filtered rows.
+    """
+    if include_dev:
+        return rows
+    accounts = _dev_accounts()
+    return [
+        row
+        for row in rows
+        if str(row.get("username") or "").strip().lower() not in accounts
+    ]
+
+
+def _with_version_urls(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach GitHub version links to admin table rows.
+
+    Args:
+        rows: Conversation or search metadata rows.
+
+    Returns:
+        list[dict[str, Any]]: Copies with ``app_version_url`` set.
+    """
+    enriched: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        version_label = str(item.get("app_version") or "").strip()
+        item["app_version_url"] = (
+            version.url_for_version(version_label) if version_label else None
+        )
+        enriched.append(item)
+    return enriched
 
 
 def _require_admin_path(username: str, conversation_id: str) -> tuple[str, str]:
@@ -99,11 +152,13 @@ def mount_admin_api(  # noqa: C901, PLR0915
     def overview(
         *,
         app_version: str = "",
+        include_dev: bool = False,
     ) -> dict[str, Any]:
         """Return dashboard totals and recent records.
 
         Args:
             app_version: Restrict statistics to one application version.
+            include_dev: Include the synthetic local dev account.
 
         Returns:
             dict[str, Any]: Dashboard payload.
@@ -131,6 +186,11 @@ def mount_admin_api(  # noqa: C901, PLR0915
             searches = searches_future.result()
             usage_7d, usage_30d, trace_error = usage_future.result()
 
+        conversations = _without_dev_accounts(
+            conversations,
+            include_dev=include_dev,
+        )
+        searches = _without_dev_accounts(searches, include_dev=include_dev)
         versions = admin_service.version_usage(conversations)
         selected_version = app_version.strip()
         if selected_version:
@@ -151,7 +211,21 @@ def mount_admin_api(  # noqa: C901, PLR0915
             key: value for key, value in usage_30d.items() if key in allowed_ids
         }
         admin_service.apply_trace_usage(conversations, usage_30d)
-        recent = [row for row in conversations if not row.get("deleted")][:10]
+        recent = _with_version_urls(
+            [row for row in conversations if not row.get("deleted")][:10],
+        )
+        recent_searches = _with_version_urls(
+            sorted(
+                searches,
+                key=lambda row: (
+                    parse_stored_timestamp(
+                        row.get("search_timestamp") or row.get("created_at"),
+                    )
+                    or datetime.min.replace(tzinfo=timezone.utc)
+                ),
+                reverse=True,
+            )[:10],
+        )
         return {
             "stats": admin_service.dashboard_stats(
                 conversations,
@@ -161,6 +235,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             ),
             "trace_error": trace_error,
             "recent_conversations": recent,
+            "recent_searches": recent_searches,
             "versions": versions,
             "selected_version": selected_version,
             "nzd_per_usd": NZD_PER_USD,
@@ -172,6 +247,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
         q: str = "",
         username: str = "",
         include_deleted: bool = False,
+        include_dev: bool = False,
         page: int = 1,
     ) -> dict[str, Any]:
         """Return paginated conversation metadata.
@@ -183,6 +259,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             lambda: conversation_store.list_all_conversations(include_deleted=True),
             label="conversations",
         )
+        rows = _without_dev_accounts(rows, include_dev=include_dev)
         filtered = admin_service.filter_conversations(
             rows,
             query=q,
@@ -197,7 +274,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
         usage_map, trace_error = admin_service.load_trace_usage(trace_service)
         admin_service.apply_trace_usage(page_rows, usage_map)
         return {
-            "rows": page_rows,
+            "rows": _with_version_urls(page_rows),
             "total": len(filtered),
             "page": current_page,
             "pages": pages,
@@ -275,6 +352,11 @@ def mount_admin_api(  # noqa: C901, PLR0915
             conversation.get("last_updated"),
         )
         conversation.pop("messages", None)
+        conversation["app_version_url"] = (
+            version.url_for_version(conversation.get("app_version"))
+            if conversation.get("app_version")
+            else None
+        )
         return {
             "conversation": conversation,
             "transcript": admin_service.conversation_entries(messages),
@@ -422,6 +504,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
         q: str = "",
         username: str = "",
         errors_only: bool = False,
+        include_dev: bool = False,
         page: int = 1,
     ) -> dict[str, Any]:
         """Return paginated search metadata.
@@ -433,6 +516,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             knowledge_search_store.list_all_search_logs,
             label="searches",
         )
+        rows = _without_dev_accounts(rows, include_dev=include_dev)
         filtered = admin_service.filter_searches(
             rows,
             query=q,
@@ -445,7 +529,7 @@ def mount_admin_api(  # noqa: C901, PLR0915
             admin_service.SEARCHES_PER_PAGE,
         )
         return {
-            "rows": page_rows,
+            "rows": _with_version_urls(page_rows),
             "total": len(filtered),
             "page": current_page,
             "pages": pages,

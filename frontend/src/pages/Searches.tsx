@@ -67,6 +67,20 @@ export function SearchesPage() {
           />
           Errors only
         </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={params.get("include_dev") === "true"}
+            onChange={(event) => {
+              const next = new URLSearchParams(params);
+              if (event.target.checked) next.set("include_dev", "true");
+              else next.delete("include_dev");
+              next.delete("page");
+              setParams(next);
+            }}
+          />
+          Include dev account
+        </label>
         <button type="submit">Filter</button>
         <button
           type="button"
@@ -84,6 +98,7 @@ export function SearchesPage() {
       {error && <div className="notice error-text">{error}</div>}
       <section className="panel">
         {data?.rows.length ? (
+          <div className="table-scroll">
           <table>
             <thead>
               <tr>
@@ -120,6 +135,7 @@ export function SearchesPage() {
               ))}
             </tbody>
           </table>
+          </div>
         ) : data ? (
           <div className="empty">No searches match these filters.</div>
         ) : (

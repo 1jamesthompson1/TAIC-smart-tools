@@ -114,6 +114,23 @@ test("admin overview renders for an allowlisted admin", async ({ page }) => {
   await page.goto("/admin");
   await expect(page.getByText("Operations console")).toBeVisible();
   await expect(page.getByRole("link", { name: /conversations/i })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Recent searches" })).toBeVisible();
+  await expect(page.getByText("engine failure").first()).toBeVisible();
+  await expect(page.getByLabel("Include dev account")).not.toBeChecked();
+  await page.goto("/admin/conversations");
+  const table = page.locator("table");
+  await expect(table).toContainText("Helicopter engine failures");
+  await expect(table).toContainText("test");
+  await expect(table).toContainText("e2e");
+  await expect(table).toContainText("production");
+  await expect(table).toContainText("1.0.0");
+  await expect(
+    table.getByRole("link", { name: "1.0.0" }),
+  ).toHaveAttribute(
+    "href",
+    "https://github.com/1jamesthompson1/TAIC-smart-tools/releases/tag/v1.0.0",
+  );
+  await expect(page.getByLabel("Include dev account")).not.toBeChecked();
 });
 
 test("editing a user message replaces it instead of appending", async ({ page, request }) => {

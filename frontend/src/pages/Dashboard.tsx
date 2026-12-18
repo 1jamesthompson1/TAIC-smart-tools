@@ -8,7 +8,7 @@ import { Link } from "react-router-dom";
 import { apiFetch } from "../api";
 import { Loading } from "../components/Spinner";
 import { decimal, money, moneyNZD, number, text } from "../format";
-import type { ConversationRow, DashboardStats } from "../types";
+import type { ConversationRow, DashboardStats, SearchRow } from "../types";
 
 interface VersionUsage {
   version: string;
@@ -18,6 +18,7 @@ interface VersionUsage {
 interface Overview {
   stats: DashboardStats;
   recent_conversations: ConversationRow[];
+  recent_searches: SearchRow[];
   versions: VersionUsage[];
   selected_version: string;
   trace_error: string;
@@ -29,15 +30,17 @@ export function DashboardPage() {
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState("");
   const [selectedVersion, setSelectedVersion] = useState("");
+  const [includeDev, setIncludeDev] = useState(false);
 
   useEffect(() => {
     setError("");
     const params = new URLSearchParams();
     if (selectedVersion) params.set("app_version", selectedVersion);
+    if (includeDev) params.set("include_dev", "true");
     apiFetch<Overview>(`/overview?${params.toString()}`)
       .then(setData)
       .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
-  }, [selectedVersion]);
+  }, [includeDev, selectedVersion]);
 
   if (error) return <div className="notice error-text">{error}</div>;
   if (!data) return <Loading label="Loading overview…" />;
@@ -64,6 +67,14 @@ export function DashboardPage() {
                 </option>
               ))}
             </select>
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={includeDev}
+              onChange={(event) => setIncludeDev(event.target.checked)}
+            />
+            Include dev account
           </label>
         </div>
       </div>
@@ -108,18 +119,20 @@ export function DashboardPage() {
         />
       </div>
 
-      <div className="grid2">
-        <section className="panel">
-          <div className="panel-head">
-            <h2>Recent conversations</h2>
-            <Link to="/admin/conversations">View all →</Link>
-          </div>
-          {data.recent_conversations.length ? (
+      <section className="panel">
+        <div className="panel-head">
+          <h2>Recent conversations</h2>
+          <Link to="/admin/conversations">View all →</Link>
+        </div>
+        {data.recent_conversations.length ? (
+          <div className="table-scroll">
             <table>
               <thead>
                 <tr>
                   <th>Title</th>
                   <th>User</th>
+                  <th>Environment</th>
+                  <th>Version</th>
                   <th>Messages</th>
                   <th>Trace cost</th>
                   <th>Updated</th>
@@ -135,6 +148,20 @@ export function DashboardPage() {
                       <div className="mono muted small">{row.id}</div>
                     </td>
                     <td>{row.username}</td>
+                    <td>{text(row.environment)}</td>
+                    <td>
+                      {row.app_version_url && row.app_version ? (
+                        <a
+                          href={row.app_version_url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {row.app_version}
+                        </a>
+                      ) : (
+                        text(row.app_version)
+                      )}
+                    </td>
                     <td>{number(row.message_count)}</td>
                     <td>{moneyNZD(row.trace_cost, data.nzd_per_usd)}</td>
                     <td className="muted small nowrap">{row.last_updated}</td>
@@ -142,12 +169,73 @@ export function DashboardPage() {
                 ))}
               </tbody>
             </table>
-          ) : (
-            <div className="empty">No conversations yet.</div>
-          )}
-        </section>
+          </div>
+        ) : (
+          <div className="empty">No conversations yet.</div>
+        )}
+      </section>
 
-      </div>
+      <section className="panel">
+        <div className="panel-head">
+          <h2>Recent searches</h2>
+          <Link to="/admin/searches">View all →</Link>
+        </div>
+        {data.recent_searches.length ? (
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Query</th>
+                  <th>User</th>
+                  <th>Type</th>
+                  <th>Results</th>
+                  <th>Version</th>
+                  <th>Status</th>
+                  <th>Time</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.recent_searches.map((row) => (
+                  <tr key={`${row.username}/${row.search_id}`}>
+                    <td>
+                      <div className="truncate" title={row.query}>
+                        {text(row.query || "(empty query)")}
+                      </div>
+                      <div className="mono muted small">{row.search_id}</div>
+                    </td>
+                    <td>{row.username}</td>
+                    <td>{row.search_type}</td>
+                    <td>{number(row.relevant_results)} / {number(row.total_results)}</td>
+                    <td>
+                      {row.app_version_url && row.app_version ? (
+                        <a
+                          href={row.app_version_url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {row.app_version}
+                        </a>
+                      ) : (
+                        text(row.app_version)
+                      )}
+                    </td>
+                    <td>
+                      {row.has_error ? (
+                        <span className="badge error">error</span>
+                      ) : (
+                        <span className="badge ok">ok</span>
+                      )}
+                    </td>
+                    <td className="muted small nowrap">{row.search_timestamp}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="empty">No searches yet.</div>
+        )}
+      </section>
 
       <section className="panel">
         <div className="panel-head">

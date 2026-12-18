@@ -89,6 +89,20 @@ export function ConversationsPage() {
           />
           Include deleted
         </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={params.get("include_dev") === "true"}
+            onChange={(event) => {
+              const next = new URLSearchParams(params);
+              if (event.target.checked) next.set("include_dev", "true");
+              else next.delete("include_dev");
+              next.delete("page");
+              setParams(next);
+            }}
+          />
+          Include dev account
+        </label>
         <button type="submit">Filter</button>
         <button type="button" className="secondary" onClick={clearFilters}>
           Clear
@@ -102,11 +116,14 @@ export function ConversationsPage() {
 
       <section className="panel">
         {data?.rows.length ? (
+          <div className="table-scroll">
           <table>
             <thead>
               <tr>
                 <th>Conversation</th>
                 <th>User</th>
+                <th>Environment</th>
+                <th>Version</th>
                 <th>Messages</th>
                 <th>Tokens</th>
                 <th>Trace cost</th>
@@ -126,6 +143,20 @@ export function ConversationsPage() {
                     <div className="mono muted small">{row.id}</div>
                   </td>
                   <td>{row.username}</td>
+                  <td>{text(row.environment)}</td>
+                  <td>
+                    {row.app_version_url && row.app_version ? (
+                      <a
+                        href={row.app_version_url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        {row.app_version}
+                      </a>
+                    ) : (
+                      text(row.app_version)
+                    )}
+                  </td>
                   <td>{number(row.message_count)}</td>
                   <td>{number(row.trace_tokens ?? 0)}</td>
                   <td>{moneyNZD(row.trace_cost, data?.nzd_per_usd)}</td>
@@ -154,6 +185,7 @@ export function ConversationsPage() {
               ))}
             </tbody>
           </table>
+          </div>
         ) : data ? (
           <div className="empty">No conversations match these filters.</div>
         ) : (

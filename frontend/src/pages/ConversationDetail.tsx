@@ -119,6 +119,7 @@ export function ConversationDetailPage() {
         <div className="meta-grid">
           <Meta label="Conversation ID" value={conversation.id} mono />
           <Meta label="User" value={conversation.username} />
+          <Meta label="Environment" value={text(conversation.environment)} />
           <Meta label="Messages" value={`${conversation.message_count} (${data.raw_message_count} raw entries)`} />
           <Meta label="Created (NZT)" value={conversation.created_at_nzt || conversation.created_at} />
           <Meta label="Last updated (NZT)" value={conversation.last_updated_nzt || conversation.last_updated} />

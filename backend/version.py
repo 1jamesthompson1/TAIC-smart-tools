@@ -11,6 +11,8 @@ from urllib.parse import quote
 
 REPOSITORY_URL = "https://github.com/1jamesthompson1/TAIC-smart-tools"
 PRODUCTION_APP_URL = "https://ask.taic.org.nz"
+_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+_COMMIT_SUFFIX_RE = re.compile(r"(?:^|-)([0-9a-f]{7,40})$", re.IGNORECASE)
 
 # Only local/test runs may use NO_LOGIN/NO_LOGS or disable secure cookies.
 # Every deployed environment (dev, beta, staging, production) uses production
@@ -202,6 +204,24 @@ def get_display_version_url() -> str:
             return f"{REPOSITORY_URL}/tree/{quote(branch, safe='/')}"
         return REPOSITORY_URL
     return f"{REPOSITORY_URL}/releases/tag/v{get_current_version()}"
+
+
+def url_for_version(display_version: str | None) -> str:
+    """Return the GitHub URL for a stored/displayed version label.
+
+    Args:
+        display_version: Version label stored on a conversation or search row.
+
+    Returns:
+        str: GitHub release, commit, or repository URL.
+    """
+    value = str(display_version or "").strip()
+    if value and _SEMVER_RE.fullmatch(value):
+        return f"{REPOSITORY_URL}/releases/tag/v{value}"
+    match = _COMMIT_SUFFIX_RE.search(value)
+    if match:
+        return f"{REPOSITORY_URL}/commit/{match.group(1)}"
+    return REPOSITORY_URL
 
 
 def get_production_app_url() -> str | None:

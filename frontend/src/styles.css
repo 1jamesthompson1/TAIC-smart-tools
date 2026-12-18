@@ -74,6 +74,7 @@ code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, m
 .badge.deleted { color: #64748b; text-decoration: line-through; }
 .error-detail { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 18px; overflow: hidden; }
+.table-scroll { width: 100%; overflow-x: auto; }
 .panel-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; margin-bottom: 12px; flex-wrap: wrap; }
 .panel-head h2 { margin: 0; }
 table { width: 100%; border-collapse: collapse; }

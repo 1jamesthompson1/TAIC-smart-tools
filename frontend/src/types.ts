@@ -62,7 +62,9 @@ export interface ConversationRow {
   last_updated: string;
   deleted: boolean;
   deleted_at: string;
+  environment?: string;
   app_version: string;
+  app_version_url?: string | null;
   db_version: string;
   last_run_status?: string;
   last_error?: string;
@@ -86,6 +88,7 @@ export interface SearchRow {
   created_at: string;
   blob_name: string;
   app_version: string;
+  app_version_url?: string | null;
 }
 
 /** One reasoning or tool-call step inside an activity block. */
