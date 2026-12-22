@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v1.1.1 (2026-12-22)
+
+### Bug Fixes
+
+- Small change to docs
+  ([`4cb64c8`](https://github.com/1jamesthompson1/TAIC-smart-tools/commit/4cb64c8e3ab943d2b65ae625ec2c30467d0725f1))
+
+
 ## v1.1.0 (2026-12-18)
 
 ### Bug Fixes
