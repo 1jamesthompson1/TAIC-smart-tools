@@ -13,16 +13,13 @@ investigation reports from TAIC, ATSB, and TSB.
 
 ### Smart Assistant
 
-An AI assistant that can search the report database, read reports, analyse
-results, and explain what it found. Use it for questions such as “compare these
-safety issues” or “summarise this report”.
+An AI assistant that can answer many different sorts of question about TAIC, ATSB, and TSB reports. It can search the database, read a report, analyse result sets, and explain what it found. Use this assistant like a research assistant at work rather than a search engine.
 
 [Open the Smart Assistant guide →](assistant.md)
 
 ### Knowledge Search
 
-A direct search over the report database. It supports meaning-based search,
-exact text search, filters, result graphs, and export.
+If you want a more traditional search experience, the Knowledge Search tool lets you search the database of reports and filter results by report type, transport mode, and date. This works much more like google in which you can either search key words or semantic meaning.
 
 [Open the Knowledge Search guide →](search.md)
 
@@ -39,5 +36,4 @@ and recommendations from TAIC, ATSB, and TSB.
 - Ask follow-up questions inside the same conversation.
 - Treat AI answers as a starting point and check the cited reports.
 
-A conversation keeps its own context. The assistant cannot see an earlier
-conversation unless you paste that information into the current one.
+A conversation keeps its own context. The assistant only know the information you give it in the current conversation.

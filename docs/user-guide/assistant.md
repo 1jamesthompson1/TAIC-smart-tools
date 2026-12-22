@@ -4,6 +4,8 @@ The assistant answers questions about TAIC, ATSB, and TSB reports. It can
 search the database, read a report, analyse result sets, and explain what it
 found.
 
+You should treat it like an assistant at work rather than a search engine. When you ask it a question give it some context to understand what you are talking about.
+
 ## Asking a question
 
 1. Type your question in the composer.
@@ -15,26 +17,19 @@ Press **Shift + Enter** for a new line instead of sending.
 Each conversation has its own context. The assistant cannot reference an
 earlier conversation unless you include that information in the current one.
 
-## Steering a response
+## Steering a response (a polite interruption)
 
-While the assistant is working, you can correct it without waiting for the run
-to finish:
+While the assistant is working, you can send another message which will be given to the model when it finishes its current thought.
 
 1. Type the correction in the composer.
 2. Click **Steer** (or press **Enter**).
 
-The message appears in the conversation immediately and is applied next. Use
-**Stop** instead if you want to cancel the run entirely.
+This is useful when you want to add additional context or ask it something else (which it will respond to after finishing the current answer).
 
-Steering changes the current run. To rewrite an earlier message and remove
-everything after it, use **Edit / undo** instead.
 
 ## Editing and retrying
 
-- **Edit / undo** below one of your messages opens an editor. Saving removes the
-  old response and everything after it, then answers the edited message.
-- **Stop** cancels the active response.
-- A follow-up question is usually the simplest way to clarify an answer.
+If the assistant's answer is quite wrong and it just didn't understand it it might be best ot edit your question. You can press the little edit symbol next to your question to change it. This can be quicker and more effective than sending a follow-up question.
 
 ## Activity and tools
 
